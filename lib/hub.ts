@@ -107,7 +107,7 @@ export async function insertReport(env: Env, siteId: string, type: string, ok: b
 }
 
 // Fire a job at the plugin. The plugin answers 202 and reports back to /api/report when done.
-export async function sendCommand(env: Env, site: Site, cmd: string, args: Record<string, unknown> = {}) {
+export async function sendCommand(env: Env, site: Site, cmd: string, args: Record<string, unknown> = {}, timeout = 20_000) {
   const body = JSON.stringify({ cmd, args });
   const ts = String(Math.floor(Date.now() / 1000));
   try {
@@ -116,7 +116,7 @@ export async function sendCommand(env: Env, site: Site, cmd: string, args: Recor
       headers: { "content-type": "application/json", "x-wpch-ts": ts, "x-wpch-sig": await sign(site.secret, ts, body) },
       body,
       // one slow site mustn't hold up a bulk send (those run in waitUntil, which has a time budget)
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeout),
     });
     if (!res.ok) {
       await insertReport(env, site.id, cmd, false, { error: describeFailure(res.status, await res.text()) });
@@ -235,8 +235,8 @@ export async function backup(env: Env, site: Site, update: boolean, only?: strin
 
 // send a command and log that it started, so pages show it running until the site reports back.
 // kind = the report type that means it finished
-export async function queue(env: Env, site: Site, cmd: string, args: Record<string, unknown> | undefined, job: string, kind = cmd) {
-  if (await sendCommand(env, site, cmd, args)) await insertReport(env, site.id, "queued", true, { job, kind });
+export async function queue(env: Env, site: Site, cmd: string, args: Record<string, unknown> | undefined, job: string, kind = cmd, timeout?: number) {
+  if (await sendCommand(env, site, cmd, args, timeout)) await insertReport(env, site.id, "queued", true, { job, kind });
 }
 
 const JOB_TIMEOUT = 30 * 60_000; // no reply by then: assume the site never ran it
@@ -262,8 +262,9 @@ export async function recentReports(env: Env, now: number) {
 }
 
 // site downloads the hub's own /wp-control-hub.zip and installs it over itself
-export async function updateConnector(env: Env, site: Site) {
-  await queue(env, site, "connector", undefined, "Connector update");
+// timeout: connectors before 0.8.1 only reply once the update is done, and LiteSpeed kills the job if the hub hangs up first
+export async function updateConnector(env: Env, site: Site, timeout?: number) {
+  await queue(env, site, "connector", undefined, "Connector update", "connector", timeout);
 }
 
 // add: WordPress emails the new user a set-password link, so no password passes through the hub

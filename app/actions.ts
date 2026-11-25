@@ -249,7 +249,7 @@ export async function runCommand(form: FormData) {
   if (only && !only.length) return;
   const scope = String(form.get("scope") ?? "both");
   if (cmd === "backup" || cmd === "update") await backup(env(), site, cmd === "update", only, (["db", "files"].includes(scope) ? scope : "both") as BackupScope);
-  else if (cmd === "connector") await updateConnector(env(), site);
+  else if (cmd === "connector") await updateConnector(env(), site, 120_000); // one site: the page can wait
   else if (cmd === "status" || cmd === "scan") await queue(env(), site, cmd, undefined, JOBS[cmd]);
   refresh();
 }
