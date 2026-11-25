@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, Google Drive backups, updates with automatic rollback, remote restore.
- * Version: 0.8.0
+ * Version: 0.8.1
  * Requires PHP: 7.4
  */
 
@@ -286,6 +286,10 @@ function wpch_can_finish_request() {
 }
 
 function wpch_finish_request() {
+	// WordPress and caching plugins hold the REST reply in output buffers until PHP exits, so the hub waited for the
+	// whole job (and gave up on long ones); hand the reply over first
+	while (ob_get_level() > 0 && @ob_end_flush());
+	flush();
 	if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
 	elseif (function_exists('litespeed_finish_request')) litespeed_finish_request();
 }
