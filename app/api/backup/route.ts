@@ -1,7 +1,7 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import { driveToken, type Env, getSite, siteOwnsBackup, verify } from "@/lib/hub";
+import { driveToken, type Env, getSite, readBackup, siteBackup, verify } from "@/lib/hub";
 
-// Plugin → hub during a restore: streams the site's own backup zip from Google Drive.
+// Plugin → hub during a restore: streams the site's own backup zip from the Storage Box (key "sb:<name>"), or from Google Drive for older backups.
 // Signed like /api/report, with the file id as the signed body.
 export async function GET(req: Request) {
   const env = getCloudflareContext().env as Env;
@@ -10,7 +10,13 @@ export async function GET(req: Request) {
   if (!site || !file || !(await verify(site.secret, req.headers.get("x-wpch-ts") ?? "", file, req.headers.get("x-wpch-sig") ?? ""))) {
     return new Response("Unauthorized", { status: 401 });
   }
-  if (!(await siteOwnsBackup(env, site.id, file))) return new Response("Not found", { status: 404 });
+  const backup = await siteBackup(env, site.id, file);
+  if (!backup) return new Response("Not found", { status: 404 });
+  if (file.startsWith("sb:")) {
+    return new Response(readBackup(env, site.id, file.slice(3), backup.parts ?? 1), {
+      headers: { "content-type": "application/zip", "content-length": String(backup.size) },
+    });
+  }
   const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file)}?alt=media&supportsAllDrives=true`, {
     headers: { authorization: `Bearer ${await driveToken(env)}` },
   });

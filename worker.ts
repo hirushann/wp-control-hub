@@ -5,7 +5,7 @@ import { default as handler } from "./.open-next/worker.js";
 import { type Env, runDaily, SESSION_COOKIE, sessionUser } from "./lib/hub";
 
 // /api/report and /api/backup authenticate with per-site HMAC instead; /api/pair proves the site by calling it back. Static files never reach the worker (assets binding).
-const PUBLIC = new Set(["/login", "/api/report", "/api/backup", "/api/pair", "/favicon.ico"]);
+const PUBLIC = new Set(["/login", "/api/report", "/api/backup", "/api/store", "/api/pair", "/favicon.ico"]);
 
 export default {
   // Gate here, not in Next proxy: Node proxy is experimental on OpenNext Cloudflare.

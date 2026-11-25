@@ -1,7 +1,7 @@
 // node --test lib/hub.test.ts
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { adminIssues, backup, PLUGIN_VERSION, checkPassword, createSession, type Env, hashPassword, passwordOk, sessionUser, sign, verify, type Report, type Site } from "./hub.ts";
 
@@ -47,10 +47,10 @@ test("password hashing", async () => {
   assert.notEqual(h, await hashPassword("correct horse"), "salted");
 });
 
-test("backup without Google Drive access records a failure and sends nothing to the site", async () => {
+test("backup without the storage password set records a failure and sends nothing to the site", async () => {
   const inserted: unknown[][] = [];
   const env = {
-    GDRIVE_FOLDER_ID: "f",
+    STORAGEBOX_URL: "https://box.example", STORAGEBOX_USER: "u1",
     DB: { prepare: () => ({ bind: (...a: unknown[]) => ({ run: async () => inserted.push(a) }) }) },
   } as unknown as Env;
   const calls: string[] = [];
@@ -64,13 +64,13 @@ test("backup without Google Drive access records a failure and sends nothing to 
   } finally {
     globalThis.fetch = realFetch;
   }
-  assert.deepEqual(calls, ["https://oauth2.googleapis.com/token"]); // never contacted the site
+  assert.deepEqual(calls, []); // never contacted the site
   assert.equal(inserted.length, 1);
   const [siteId, type, ok, data] = inserted[0];
   assert.equal(siteId, "s1");
   assert.equal(type, "backup");
   assert.equal(ok, 0);
-  assert.match(String(data), /Token has been expired or revoked\. \(updates skipped\)/);
+  assert.match(String(data), /STORAGEBOX_PASSWORD secret missing\) \(updates skipped\)/);
 });
 
 test("PLUGIN_VERSION matches the plugin header (bump both together)", () => {
@@ -287,4 +287,56 @@ test("connector runs hub jobs after answering, falling back to WP-cron only when
   const run = (c: boolean) => JSON.parse(execFileSync("php", ["-r", harness(c), plugin]).toString());
   assert.deepEqual(run(true), { status: 202, data: { running: "status" }, log: ["add_action:shutdown", "finish", 'run:status:{"x":1}'] }, "answer first, then run in-process");
   assert.deepEqual(run(false), { status: 202, data: { queued: "status" }, log: ["cron:status"] }, "no early finish: queue on WP-cron");
+});
+
+test("backup upload tickets: only this site, this backup name, until they expire", async () => {
+  const { uploadTicket, ticketOk, backupPart } = await import("./hub.ts");
+  const site = { id: "s1", url: "https://a.com", secret: "sec", allowed_admins: "", created_at: 0, org_id: null };
+  const now = Date.UTC(2026, 10, 25);
+  const t = await uploadTicket(site, "a.com_x.zip", now);
+  assert.ok(await ticketOk(site, "a.com_x.zip", t.exp, t.tok, now + 3600_000));
+  assert.ok(!(await ticketOk(site, "a.com_y.zip", t.exp, t.tok, now)), "other backup name");
+  assert.ok(!(await ticketOk({ ...site, id: "s2" }, "a.com_x.zip", t.exp, t.tok, now)), "other site");
+  assert.ok(!(await ticketOk(site, "a.com_x.zip", t.exp, t.tok, now + 13 * 3600_000)), "expired");
+  assert.ok(!(await ticketOk(site, "a.com_x.zip", String(Number(t.exp) + 9999), t.tok, now)), "stretched expiry");
+  assert.equal(backupPart("s1", "a.zip", 7), "wpch/s1/a.zip.p007");
+});
+
+test("connector uploads a backup in pieces and cleans up leftover temp files", () => {
+  // real wpch_store against a tiny PHP server that fails the first try of piece 2, then checks the pieces add up
+  const dir = execFileSync("mktemp", ["-d"]).toString().trim();
+  const server = `<?php
+    $q = $_GET; $n = (int) $q['part']; $f = "${dir}/try" . $n;
+    if ($n === 2 && !file_exists($f)) { touch($f); http_response_code(502); return; }
+    file_put_contents("${dir}/p" . $n, file_get_contents('php://input'));
+    http_response_code(201);`;
+  writeFileSync(`${dir}/server.php`, server);
+  const port = 8900 + Math.floor(Math.random() * 90);
+  const srv = spawn("php", ["-S", `127.0.0.1:${port}`, `${dir}/server.php`], { stdio: "ignore" });
+  try {
+    execFileSync("sleep", ["0.5"]);
+    const harness = `
+      const MB_IN_BYTES = 1048576, HOUR_IN_SECONDS = 3600; define('WPCH_DIR', '${dir}/tmp'); mkdir(WPCH_DIR);
+      function wpch_conn() { return ['id' => 'site1']; }
+      function add_query_arg($a, $u) { return $u . '?' . http_build_query($a); }
+      function sleep_($s) {}
+      $src = file_get_contents($argv[1]);
+      foreach (['wpch_store', 'wpch_clean_tmp'] as $fn) { preg_match('/^function ' . $fn . '\\\\(.*?^}$/sm', $src, $m); eval(str_replace('sleep(5 * $try)', 'sleep_(0)', $m[0])); }
+      $zip = WPCH_DIR . '/b.zip'; file_put_contents($zip, str_repeat('abcdefghij', 25)); // 250 bytes
+      $r = wpch_store($zip, ['url' => 'http://127.0.0.1:${port}/', 'name' => 'x.zip', 'exp' => '1', 'tok' => 't'], 100);
+      $joined = ''; for ($i = 1; $i <= $r['parts']; $i++) $joined .= file_get_contents('${dir}/p' . $i);
+      file_put_contents(WPCH_DIR . '/old.sql', 'x'); touch(WPCH_DIR . '/old.sql', time() - 4 * 3600);
+      file_put_contents(WPCH_DIR . '/new.zip', 'y'); file_put_contents(WPCH_DIR . '/.htaccess', 'z'); touch(WPCH_DIR . '/.htaccess', time() - 9 * 3600);
+      unlink($zip);
+      $freed = wpch_clean_tmp(3 * HOUR_IN_SECONDS);
+      echo json_encode(['r' => $r, 'same' => $joined === str_repeat('abcdefghij', 25), 'freed' => $freed, 'left' => array_map('basename', glob(WPCH_DIR . '/{*,.htaccess}', GLOB_BRACE))]);`;
+    const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+    const out = JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString());
+    assert.deepEqual(out.r, { key: "sb:x.zip", parts: 3 });
+    assert.ok(out.same, "pieces join back into the original file (piece 2 retried)");
+    assert.equal(out.freed, 1, "only the 4-hour-old leftover goes");
+    assert.deepEqual(out.left.sort(), [".htaccess", "new.zip"]);
+  } finally {
+    srv.kill();
+  }
 });

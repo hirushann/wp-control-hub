@@ -7,7 +7,7 @@ Next.js dashboard on Cloudflare Workers (OpenNext + D1 + Cron) that manages many
 |---|---|
 | Malware scan every 2 days | Plugin checks core files against wordpress.org checksums, PHP in uploads, unknown files in core dirs, and known malicious code patterns |
 | Daily admin account check | Plugin lists administrators; hub flags more than `MAX_ADMINS` or anyone not in the site's allowed list |
-| Daily backup to Google Drive | Plugin zips files + DB dump and uploads it to a Drive folder via a one-off upload URL from the hub (sites never hold Google credentials) |
+| Daily backup to a Hetzner Storage Box | Plugin zips files + DB dump and sends it to the hub in ≤90 MB pieces with a one-time upload ticket; the hub writes them to the Storage Box over WebDAV (sites never hold its password). Leftover temp files from killed jobs are cleaned up. |
 | Manual backups | Database + files, database only, or files only (updates always take a full backup) |
 | Debug / maintenance mode | Toggle from the site page. Debug mode sets `WP_DEBUG` (never displayed to visitors), Debug log sets `WP_DEBUG_LOG` (writes `wp-content/debug.log` while debug mode is on), both in wp-config.php; maintenance shows visitors a 503 page while logged-in admins see the site |
 | Daily updates with rollback | After the backup, plugin updates core/plugins/themes, loads the home page and login page, and restores the backup automatically if either fails. Premium (non-wordpress.org) updates are skipped unless ticked on the site page |
@@ -21,13 +21,13 @@ Both directions use HMAC-SHA256 with a per-site secret and a 5-minute timestamp 
 1. `npm install`
 2. `npx wrangler d1 create wp-control-hub` and put the `database_id` in `wrangler.jsonc`
 3. `npm run db:init`
-4. Google Drive: in Google Cloud Console enable the Drive API, create an OAuth client (type *Web application*, redirect URI `https://developers.google.com/oauthplayground`). Set the consent screen to *Internal* (Workspace) or *In production* — in *Testing* the refresh token expires after 7 days. In the [OAuth Playground](https://developers.google.com/oauthplayground) tick “Use your own OAuth credentials”, authorize scope `https://www.googleapis.com/auth/drive`, exchange for tokens and copy the refresh token. Put the backup folder's id in `GDRIVE_FOLDER_ID` in `wrangler.jsonc`.
-5. Secrets (dashboard → Workers → wp-control-hub → Settings → Variables and Secrets, type *Secret*): `ADMIN_PASSWORD`, `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`
+4. Backups: enable WebDAV on the Storage Box (Hetzner Robot → Storage Box → Settings), set `STORAGEBOX_URL`/`STORAGEBOX_USER` in `wrangler.jsonc` and the `STORAGEBOX_PASSWORD` secret. Google Drive (only to restore backups made before the switch): in Google Cloud Console enable the Drive API, create an OAuth client (type *Web application*, redirect URI `https://developers.google.com/oauthplayground`). Set the consent screen to *Internal* (Workspace) or *In production* — in *Testing* the refresh token expires after 7 days. In the [OAuth Playground](https://developers.google.com/oauthplayground) tick “Use your own OAuth credentials”, authorize scope `https://www.googleapis.com/auth/drive`, exchange for tokens and copy the refresh token. Put the backup folder's id in `GDRIVE_FOLDER_ID` in `wrangler.jsonc`.
+5. Secrets (dashboard → Workers → wp-control-hub → Settings → Variables and Secrets, type *Secret*): `ADMIN_PASSWORD`, `STORAGEBOX_PASSWORD`, and for old Drive backups `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`
 6. `npm run deploy`
 7. Sign in at `/login` with `ADMIN_PASSWORD`. The login check runs in `worker.ts` in front of every page and action
    (`/api/report` is left open; it checks each site's HMAC signature instead). Changing the password signs everyone out.
    Recommended: a Cloudflare WAF rate-limit rule on `POST /login`.
-8. Old backups are never deleted automatically: clean the Drive folder now and then.
+8. Old backups are never deleted automatically: clean `wpch/<site id>/` on the Storage Box now and then.
 
 ## Adding a site
 

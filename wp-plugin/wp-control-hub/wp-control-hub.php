@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, Google Drive backups, updates with automatic rollback, remote restore.
- * Version: 0.7.1
+ * Version: 0.8.0
  * Requires PHP: 7.4
  */
 
@@ -319,10 +319,11 @@ function wpch_run_job($cmd, $args) {
 			return;
 		}
 		update_option('wpch_lock', time(), false);
+		wpch_clean_tmp(0); // we hold the lock, so anything still in the temp folder is a leftover
 	}
 	try {
 		switch ($cmd) {
-			case 'status':  wpch_report('status', true, wpch_status()); break;
+			case 'status':  wpch_report('status', true, wpch_status() + ['cleaned' => wpch_clean_tmp(3 * HOUR_IN_SECONDS)]); break;
 			case 'scan':    wpch_report('scan', true, wpch_scan()); break;
 			case 'backup':  wpch_backup($args); break;
 			case 'restore': wpch_restore($args); break;
@@ -518,42 +519,76 @@ function wpch_make_backup($scope = 'both') {
 	$zip = new ZipArchive();
 	if ($zip->open($zipfile, ZipArchive::CREATE) !== true) throw new Exception('Cannot create zip');
 	$sql = null;
-	if ($scope !== 'files') {
-		$sql = wpch_tmp('sql');
-		wpch_dump_db($sql);
-		$zip->addFile($sql, 'wpch-db.sql');
-	}
-	if ($scope !== 'db') {
-		foreach (wpch_files(ABSPATH) as $path) {
-			if (preg_match(WPCH_SKIP, $path)) continue;
-			$zip->addFile($path, substr($path, strlen(ABSPATH)));
+	$ok  = false;
+	try {
+		if ($scope !== 'files') {
+			$sql = wpch_tmp('sql');
+			wpch_dump_db($sql);
+			$zip->addFile($sql, 'wpch-db.sql');
 		}
+		if ($scope !== 'db') {
+			foreach (wpch_files(ABSPATH) as $path) {
+				if (preg_match(WPCH_SKIP, $path)) continue;
+				$zip->addFile($path, substr($path, strlen(ABSPATH)));
+			}
+		}
+		$ok = $zip->close();
+	} finally {
+		// a failed dump or zip used to leave both files behind
+		if ($sql) @unlink($sql);
+		if (!$ok) @unlink($zipfile);
 	}
-	$ok = $zip->close();
-	if ($sql) unlink($sql);
-	if (!$ok) throw new Exception('Writing backup zip failed');
+	if (!$ok) throw new Exception('Writing backup zip failed (is the disk full?)');
 	return $zipfile;
 }
 
-function wpch_upload($file, $url) {
-	$fh = fopen($file, 'rb');
-	$ch = curl_init($url);
-	curl_setopt_array($ch, [
-		CURLOPT_UPLOAD         => true, // PUT
-		CURLOPT_INFILE         => $fh,
-		CURLOPT_INFILESIZE     => filesize($file),
-		CURLOPT_RETURNTRANSFER => true,
-		CURLOPT_HTTPHEADER     => ['Content-Type: application/zip'],
-	]);
-	$res  = curl_exec($ch);
-	$code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-	$err  = curl_error($ch);
-	curl_close($ch);
-	fclose($fh);
-	if ($code !== 200 && $code !== 201) throw new Exception("Upload to Google Drive failed (HTTP $code): " . ($err ?: substr((string) $res, 0, 300)));
-	$id = json_decode((string) $res, true)['id'] ?? '';
-	if (!$id) throw new Exception('Upload to Google Drive returned no file id');
-	return $id;
+// Sends the zip to the hub in pieces (Cloudflare caps a request at 100 MB); the hub writes them to the backup storage.
+// $u = the one-time upload ticket from the backup command.
+function wpch_store($file, $u, $chunk = 90 * MB_IN_BYTES) {
+	$size  = filesize($file);
+	$parts = max(1, (int) ceil($size / $chunk));
+	$c     = wpch_conn();
+	$fh    = fopen($file, 'rb');
+	try {
+		for ($i = 1; $i <= $parts; $i++) {
+			$len = min($chunk, $size - ($i - 1) * $chunk);
+			$url = add_query_arg(['name' => $u['name'], 'part' => $i, 'exp' => $u['exp'], 'tok' => $u['tok']], $u['url']);
+			for ($try = 1; ; $try++) {
+				fseek($fh, ($i - 1) * $chunk);
+				$ch = curl_init($url);
+				curl_setopt_array($ch, [
+					CURLOPT_UPLOAD         => true, // PUT, streamed from disk
+					CURLOPT_INFILE         => $fh,
+					CURLOPT_INFILESIZE     => $len,
+					CURLOPT_RETURNTRANSFER => true,
+					CURLOPT_TIMEOUT        => 900,
+					CURLOPT_HTTPHEADER     => ['Content-Type: application/octet-stream', 'x-wpch-site: ' . $c['id']],
+				]);
+				$res  = curl_exec($ch);
+				$code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+				$err  = curl_error($ch);
+				curl_close($ch);
+				if ($code === 201) break;
+				if ($try >= 3) throw new Exception("Upload of backup piece $i/$parts failed (HTTP $code): " . ($err ?: substr((string) $res, 0, 300)));
+				sleep(5 * $try);
+			}
+		}
+	} finally {
+		fclose($fh);
+	}
+	return ['key' => 'sb:' . $u['name'], 'parts' => $parts];
+}
+
+// Deletes backup temp files older than $max_age seconds. A job PHP never finished (killed on a time or memory limit)
+// skips its own cleanup, and those leftovers filled up sites' disks.
+function wpch_clean_tmp($max_age) {
+	$freed = 0;
+	foreach ((array) glob(WPCH_DIR . '/*') as $f) {
+		if (!preg_match('/\.(zip|sql)$/', $f) || time() - (int) @filemtime($f) < $max_age) continue;
+		$freed += (int) @filesize($f);
+		@unlink($f);
+	}
+	return $freed;
 }
 
 function wpch_restore_db($zipfile) {
@@ -656,8 +691,8 @@ function wpch_backup($args) {
 	$scope = $will_update ? 'both' : (in_array($args['scope'] ?? '', ['db', 'files'], true) ? $args['scope'] : 'both');
 	$zip = wpch_make_backup($scope);
 	try {
-		$file_id = wpch_upload($zip, $args['put_url']);
-		wpch_report('backup', true, ['key' => $file_id, 'name' => $args['name'] ?? '', 'size' => filesize($zip), 'update' => (bool) $will_update, 'scope' => $scope]);
+		$stored = wpch_store($zip, $args['upload']);
+		wpch_report('backup', true, $stored + ['name' => $args['name'] ?? '', 'size' => filesize($zip), 'update' => (bool) $will_update, 'scope' => $scope]);
 		if ($will_update) {
 			try {
 				wpch_report('update', true, wpch_update($zip, $only));
@@ -674,7 +709,7 @@ function wpch_backup($args) {
 function wpch_restore($args) {
 	$zip = wpch_tmp('zip');
 	try {
-		// streamed from Google Drive through the hub; signed like reports (signed body = file id)
+		// streamed from the backup storage through the hub; signed like reports (signed body = backup key)
 		$c  = wpch_conn();
 		$id = (string) $args['key'];
 		$ts = (string) time();

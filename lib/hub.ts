@@ -1,12 +1,12 @@
 // relative imports only: worker.ts (cron) bundles this file outside Next
-export type Env = CloudflareEnv & { ADMIN_PASSWORD: string; GDRIVE_CLIENT_ID: string; GDRIVE_CLIENT_SECRET: string; GDRIVE_REFRESH_TOKEN: string };
+export type Env = CloudflareEnv & { ADMIN_PASSWORD: string; GDRIVE_CLIENT_ID: string; GDRIVE_CLIENT_SECRET: string; GDRIVE_REFRESH_TOKEN: string; STORAGEBOX_URL: string; STORAGEBOX_USER: string; STORAGEBOX_PASSWORD: string; HUB_URL: string };
 export type Site = { id: string; url: string; secret: string; allowed_admins: string; created_at: number; org_id: string | null };
 export type Org = { id: string; name: string; created_at: number; sites: number };
 export type Report = { id: number; site_id: string; type: string; ok: number; data: string; created_at: number };
 
 export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings"];
 // connector plugin version this hub serves at /wp-control-hub.zip; must match the plugin header (checked in hub.test.ts)
-export const PLUGIN_VERSION = "0.7.1";
+export const PLUGIN_VERSION = "0.8.0";
 export type BackupScope = "both" | "db" | "files";
 const enc = new TextEncoder();
 
@@ -205,8 +205,7 @@ export function describeFailure(status: number, body: string) {
   return `HTTP ${status}: ${hint}${text ? ` (page says: “${text.slice(0, 120)}${text.length > 120 ? "…" : ""}”)` : ""}.`;
 }
 
-/* Backups live in one Google Drive folder. The hub holds the OAuth refresh token; sites only ever get a
-   one-off resumable upload URL (no auth needed to PUT to it) and download restores through /api/backup. */
+// Backups made before the Storage Box switch are in Google Drive; this token is only used to restore those.
 export async function driveToken(env: Env) {
   const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
@@ -220,16 +219,6 @@ export async function driveToken(env: Env) {
   return j.access_token;
 }
 
-async function driveUploadUrl(env: Env, name: string) {
-  const res = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true", {
-    method: "POST",
-    headers: { authorization: `Bearer ${await driveToken(env)}`, "content-type": "application/json; charset=UTF-8", "x-upload-content-type": "application/zip" },
-    body: JSON.stringify({ name, parents: [env.GDRIVE_FOLDER_ID] }),
-  });
-  const url = res.headers.get("location");
-  if (!res.ok || !url) throw new Error(`Google Drive upload setup failed (HTTP ${res.status}): ${(await res.text()).slice(0, 200)}`);
-  return url;
-}
 
 // update=true: plugin backs up, uploads, runs updates, health-checks, auto-rolls back on failure
 // only: update ids to install (plugin file, theme slug, "core"); omitted = all pending
@@ -237,14 +226,10 @@ async function driveUploadUrl(env: Env, name: string) {
 export async function backup(env: Env, site: Site, update: boolean, only?: string[], scope: BackupScope = "both") {
   if (update) scope = "both";
   const name = `${host(site.url)}_${new Date().toISOString().replace(/[:.]/g, "-")}${scope === "both" ? "" : `_${scope}`}.zip`;
-  let put_url: string;
-  try {
-    put_url = await driveUploadUrl(env, name);
-  } catch (e) {
-    // no backup → no update either; say why in Activity instead of failing silently
-    return insertReport(env, site.id, "backup", false, { error: `${e instanceof Error ? e.message : e}${update ? " (updates skipped)" : ""}` });
-  }
-  await queue(env, site, "backup", { name, put_url, update, scope, ...(only && { only }) },
+  // no backup → no update either; say why in Activity instead of failing silently
+  if (!env.STORAGEBOX_PASSWORD) return insertReport(env, site.id, "backup", false, { error: `Backup storage isn't set up (STORAGEBOX_PASSWORD secret missing)${update ? " (updates skipped)" : ""}` });
+  const upload = { url: `${env.HUB_URL}/api/store`, name, ...(await uploadTicket(site, name)) };
+  await queue(env, site, "backup", { name, upload, update, scope, ...(only && { only }) },
     update ? "Backup & update" : scope === "db" ? "Database backup" : scope === "files" ? "Files backup" : "Backup", update ? "update" : "backup");
 }
 
@@ -297,13 +282,60 @@ export async function userCommand(env: Env, site: Site, args: { action: "add"; l
 export const connectorVersion = (status?: Report) => (status?.ok ? (JSON.parse(status.data).connector as string | undefined) : undefined);
 
 // key = Drive file id; only ids this site reported as its own backups
-export async function siteOwnsBackup(env: Env, siteId: string, key: string) {
-  return !!(await env.DB.prepare("SELECT 1 FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 AND json_extract(data, '$.key') = ?")
-    .bind(siteId, key).first());
+// the backup this site reported under this key, or null: sites can only restore their own backups
+export async function siteBackup(env: Env, siteId: string, key: string) {
+  const row = await env.DB.prepare("SELECT data FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 AND json_extract(data, '$.key') = ?")
+    .bind(siteId, key).first<{ data: string }>();
+  return row ? (JSON.parse(row.data) as { key: string; size: number; parts?: number }) : null;
+}
+
+/* ---------- Backup storage: Hetzner Storage Box over WebDAV ----------
+   Its password stays in the hub; a site gets a one-time ticket for one backup name and sends the zip here in pieces
+   (Cloudflare caps a request at 100 MB). Pieces live at wpch/<site id>/<name>.p001, .p002, … and restores stream them back joined.
+   Backups made before the switch (key = a Google Drive file id) still restore from Drive. */
+const TICKET_TTL = 12 * 3600; // zipping a big site plus uploading can take hours
+
+export async function uploadTicket(site: Site, name: string, now = Date.now()) {
+  const exp = String(Math.floor(now / 1000) + TICKET_TTL);
+  return { exp, tok: await sign(site.secret, exp, `store:${site.id}:${name}`) };
+}
+
+export async function ticketOk(site: Site, name: string, exp: string, tok: string, now = Date.now()) {
+  return /^\d+$/.test(exp) && Number(exp) > now / 1000 && safeEqual(await sign(site.secret, exp, `store:${site.id}:${name}`), tok);
+}
+
+const sbAuth = (env: Env) => ({ authorization: `Basic ${btoa(`${env.STORAGEBOX_USER}:${env.STORAGEBOX_PASSWORD}`)}` });
+const sbUrl = (env: Env, path: string) => `${env.STORAGEBOX_URL.replace(/\/+$/, "")}/${path}`;
+export const backupPart = (siteId: string, name: string, part: number) => `wpch/${siteId}/${name}.p${String(part).padStart(3, "0")}`;
+
+export async function storePart(env: Env, siteId: string, name: string, part: number, body: ReadableStream, length: number | null) {
+  // 405 = folder already there
+  for (const dir of ["wpch/", `wpch/${siteId}/`]) await fetch(sbUrl(env, dir), { method: "MKCOL", headers: sbAuth(env) });
+  let stream = body;
+  if (length !== null) { // WebDAV wants a length; keep streaming instead of buffering up to 100 MB
+    const fixed = new FixedLengthStream(length);
+    body.pipeTo(fixed.writable).catch(() => {});
+    stream = fixed.readable;
+  }
+  const res = await fetch(sbUrl(env, backupPart(siteId, name, part)), { method: "PUT", headers: sbAuth(env), body: stream });
+  if (!res.ok) throw new Error(`Backup storage refused piece ${part}: HTTP ${res.status}`);
+}
+
+export function readBackup(env: Env, siteId: string, name: string, parts: number) {
+  const { readable, writable } = new TransformStream();
+  (async () => {
+    for (let i = 1; i <= parts; i++) {
+      const res = await fetch(sbUrl(env, backupPart(siteId, name, i)), { headers: sbAuth(env) });
+      if (!res.ok || !res.body) throw new Error(`Backup storage: piece ${i} HTTP ${res.status}`);
+      await res.body.pipeTo(writable, { preventClose: true });
+    }
+    await writable.close();
+  })().catch((e) => writable.abort(e));
+  return readable;
 }
 
 export async function restore(env: Env, site: Site, key: string) {
-  if (!(await siteOwnsBackup(env, site.id, key))) throw new Error("Backup does not belong to this site");
+  if (!(await siteBackup(env, site.id, key))) throw new Error("Backup does not belong to this site");
   await queue(env, site, "restore", { key }, "Restore");
 }
 
