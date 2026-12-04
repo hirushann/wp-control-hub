@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.11.1
+ * Version: 0.12.0
  * Requires PHP: 7.4
  */
 
@@ -542,7 +542,11 @@ function wpch_log_result($type, $ok, $d) {
 		case 'scan':
 			$n = count((array) ($d['findings'] ?? []));
 			return $n ? "$n suspicious files" : 'No suspicious files';
-		case 'restore':   return 'Restored ' . preg_replace('/^sb:/', '', (string) ($d['key'] ?? ''));
+		case 'restore':
+			$text = 'Restored ' . preg_replace('/^sb:/', '', (string) ($d['key'] ?? ''));
+			if (!empty($d['checked'])) $text .= !empty($d['was_broken']) ? '; the site works again' : '; checked: the site works';
+			elseif (!empty($d['note'])) $text .= '; ' . $d['note'];
+			return $text;
 		case 'connector': return 'Now version ' . ($d['version'] ?? '?');
 		case 'user':      return (($d['action'] ?? '') === 'delete' ? 'Deleted ' : 'Added ') . ($d['login'] ?? '') . (isset($d['role']) ? ' (' . $d['role'] . ')' : '');
 		case 'settings':  return implode(', ', array_map(fn($k, $v) => $k . ' ' . ($v ? 'on' : 'off'), array_keys($d), $d));
@@ -945,9 +949,15 @@ register_deactivation_hook(__FILE__, function () {
 	wpch_clean_tmp(0);
 });
 
+// Our own options come through a database restore unchanged: the hub connection (it may have been re-paired since
+// the backup), the activity log, and the lock of the job doing the restore.
+const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock'];
+
 function wpch_restore_db($zipfile) {
 	$sql    = wpch_tmp('sql');
 	$safety = wpch_tmp('sql');
+	$keep   = [];
+	foreach (WPCH_KEEP_OPTIONS as $o) $keep[$o] = wpch_option($o);
 	try {
 		if (!copy("zip://$zipfile#wpch-db.sql", $sql)) throw new Exception('Cannot read database dump from backup');
 		wpch_dump_db($safety);
@@ -960,7 +970,22 @@ function wpch_restore_db($zipfile) {
 	} finally {
 		@unlink($sql);
 		@unlink($safety);
+		foreach ($keep as $o => $v) {
+			if ($v === false) delete_option($o);
+			else update_option($o, $v, false);
+			wpch_flush_option_cache($o);
+		}
 	}
+}
+
+// what a backup zip holds: 'both', 'db' or 'files'
+function wpch_zip_scope($zipfile) {
+	$zip = new ZipArchive();
+	if ($zip->open($zipfile) !== true) throw new Exception('Cannot open backup zip');
+	$db    = $zip->locateName('wpch-db.sql') !== false;
+	$files = $zip->numFiles > ($db ? 1 : 0);
+	$zip->close();
+	return $db && $files ? 'both' : ($db ? 'db' : 'files');
 }
 
 function wpch_restore_zip($zipfile) {
@@ -1081,27 +1106,74 @@ function wpch_backup($args) {
 	}
 }
 
+/* Restore: download the backup, check the site, make a local safety copy of what the restore will replace, restore,
+   then check the site again (homepage and login page load, no "critical error"). If the site worked before and doesn't
+   after, the safety copy goes back and the restore is reported as failed. A site that was already broken gets no safety
+   copy (there's nothing good to go back to) and is only checked afterwards. */
 function wpch_restore($args) {
-	$zip = wpch_tmp('zip');
+	$zip    = wpch_tmp('zip');
+	$safety = null;
+	$key    = (string) $args['key'];
 	try {
 		// streamed from the backup storage through the hub; signed like reports (signed body = backup key)
 		$c  = wpch_conn();
-		$id = (string) $args['key'];
 		$ts = (string) time();
-		wpch_phase(0, 100);
+		wpch_phase(0, 30);
 		wpch_progress('Downloading the backup', 0);
-		$r  = wp_remote_get(rtrim($c['hub'], '/') . '/api/backup?file=' . rawurlencode($id), [
+		$r  = wp_remote_get(rtrim($c['hub'], '/') . '/api/backup?file=' . rawurlencode($key), [
 			'stream' => true, 'filename' => $zip, 'timeout' => 3600,
-			'headers' => ['x-wpch-site' => $c['id'], 'x-wpch-ts' => $ts, 'x-wpch-sig' => wpch_sign($c['secret'], $ts, $id)],
+			'headers' => ['x-wpch-site' => $c['id'], 'x-wpch-ts' => $ts, 'x-wpch-sig' => wpch_sign($c['secret'], $ts, $key)],
 		]);
 		if (is_wp_error($r) || wp_remote_retrieve_response_code($r) !== 200) {
 			throw new Exception('Backup download failed: ' . (is_wp_error($r) ? $r->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code($r)));
 		}
-		wpch_phase(40, 100);
-		wpch_restore_zip($zip);
-		wpch_report('restore', true, ['key' => $args['key']]);
+
+		wpch_phase(30, 60);
+		wpch_progress('Checking the site before restoring', 0);
+		$before = wpch_health_problem();
+		if (!$before) {
+			wpch_progress('Making a safety copy of the site', 5);
+			try {
+				$safety = wpch_make_backup(wpch_zip_scope($zip));
+			} catch (Throwable $e) {
+				throw new Exception('Could not make a safety copy before restoring, so nothing was changed: ' . $e->getMessage());
+			}
+		}
+
+		wpch_phase(60, 90);
+		try {
+			wpch_restore_zip($zip);
+		} catch (Throwable $e) {
+			if (!$safety) throw $e;
+			wpch_progress('Restore failed: putting the site back', null);
+			wpch_restore_zip($safety);
+			throw new Exception($e->getMessage() . ' (site put back as it was)');
+		}
+
+		wpch_phase(90, 100);
+		wpch_progress('Checking the restored site works', 0);
+		$after = wpch_health_problem();
+		if ($after && $safety) {
+			wpch_progress('Putting the site back: ' . $after, null);
+			wpch_restore_zip($safety);
+			wpch_report('restore', false, ['key' => $key, 'rolled_back' => true, 'reason' => $after,
+				'error' => "The restored site didn't work ($after), so it was put back as it was before the restore."]);
+			return;
+		}
+		if ($after && strpos($after, 'unreachable') !== false && $after === $before) {
+			// the site can't reach itself (some hosts block it): restored, but neither check could run
+			wpch_report('restore', true, ['key' => $key, 'checked' => false, 'note' => "Couldn't check the site afterwards: $after"]);
+			return;
+		}
+		if ($after) {
+			wpch_report('restore', false, ['key' => $key, 'restored' => true,
+				'error' => "Restored, but the site still doesn't work: $after. It wasn't working before the restore either ($before)."]);
+			return;
+		}
+		wpch_report('restore', true, ['key' => $key, 'checked' => true, 'was_broken' => (bool) $before]);
 	} finally {
 		@unlink($zip);
+		if ($safety) @unlink($safety);
 	}
 }
 

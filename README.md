@@ -11,7 +11,7 @@ Next.js dashboard on Cloudflare Workers (OpenNext + D1 + Cron) that manages many
 | Manual backups | Database + files, database only, or files only (updates always take a full backup) |
 | Debug / maintenance mode | Toggle from the site page. Debug mode sets `WP_DEBUG` (never displayed to visitors), Debug log sets `WP_DEBUG_LOG` (writes `wp-content/debug.log` while debug mode is on), both in wp-config.php; maintenance shows visitors a 503 page while logged-in admins see the site |
 | Daily updates with rollback | After the backup, plugin updates core/plugins/themes, loads the home page and login page, and restores the backup automatically if either fails. Premium (non-wordpress.org) updates are skipped unless ticked on the site page |
-| Manual rollback / remote restore | Site page → Backups → Restore (backups taken before updates are marked "pre-update") |
+| Manual rollback / remote restore | Site page → Backups → Restore (backups taken before updates are marked "pre-update"). Connector 0.12.0+ makes a local safety copy first, then loads the home and login pages after restoring; if the site worked before and doesn't after, it puts the safety copy back and reports the restore as failed. The hub connection and the site's activity log survive a database restore |
 
 Flow: hub sends a signed command → plugin queues it in WP-Cron and replies 202 → when done, plugin POSTs a signed report to `/api/report`.
 Both directions use HMAC-SHA256 with a per-site secret and a 5-minute timestamp window.

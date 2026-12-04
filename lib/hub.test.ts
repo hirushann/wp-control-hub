@@ -967,3 +967,73 @@ test("Storage Box space: free from FTPS AVBL or WebDAV quota, used from the pick
     globalThis.fetch = realFetch;
   }
 });
+
+test("connector restore: safety copy first, site checked afterwards, put back if the restore broke it", () => {
+  const dir = execFileSync("mktemp", ["-d"]).toString().trim();
+  const harness = (health: string, opts = "") => `
+    define('DIR', '${dir}'); define('WPCH_OPT', 'wpch_connection'); const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock'];
+    $R = []; $HEALTH = ${health}; $N = 0; ${opts}
+    function wpch_tmp($ext) { return DIR . '/t' . (++$GLOBALS['N']) . ".$ext"; }
+    function wpch_conn() { return ['hub' => 'https://hub', 'id' => 's1', 'secret' => 'k']; }
+    function wpch_sign($s, $t, $b) { return 'sig'; }
+    function is_wp_error($r) { return false; }
+    function wp_remote_retrieve_response_code($r) { return 200; }
+    function wp_remote_get($url, $a) { $z = new ZipArchive(); $z->open($a['filename'], ZipArchive::CREATE); $z->addFromString('wpch-db.sql', 'x'); $z->addFromString('index.php', 'x'); $z->close(); return []; }
+    function wpch_phase($a, $b) {}
+    function wpch_progress($t, $p) {}
+    function wpch_health_problem() { return array_shift($GLOBALS['HEALTH']); }
+    function wpch_make_backup($scope) { if (!empty($GLOBALS['NOSPACE'])) throw new Exception('disk full'); $GLOBALS['R'][] = "safety:$scope"; $f = wpch_tmp('zip'); file_put_contents($f, 'safety'); return $f; }
+    function wpch_restore_zip($f) { $what = file_get_contents($f) === 'safety' ? 'safety' : 'backup'; $GLOBALS['R'][] = "restore:$what"; if ($what === 'backup' && !empty($GLOBALS['BADZIP'])) throw new Exception('Extracting files failed'); }
+    function wpch_report($t, $ok, $d) { $GLOBALS['R'][] = ['ok' => $ok] + $d; }
+    $src = file_get_contents($argv[1]);
+    foreach (['wpch_restore', 'wpch_zip_scope'] as $fn) { preg_match('/^function ' . $fn . '\\\\(.*?^}$/sm', $src, $m); eval($m[0]); }
+    try { wpch_restore(['key' => 'sb:b.zip']); } catch (Throwable $e) { $R[] = 'error: ' . $e->getMessage(); }
+    $R[] = count(glob(DIR . '/*')) . ' temp files left';
+    echo json_encode($R);`;
+  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+  const run = (health: (string | null)[], opts = "") => JSON.parse(execFileSync("php", ["-r", harness(JSON.stringify(health).replace(/^\[/, "[").replace(/"/g, "'"), opts), plugin]).toString());
+  try {
+    assert.deepEqual(run([null, null]), ["safety:both", "restore:backup", { ok: true, key: "sb:b.zip", checked: true, was_broken: false }, "0 temp files left"]);
+    const broke = run([null, "https://x/ returned HTTP 500"]);
+    assert.deepEqual(broke.slice(0, 3), ["safety:both", "restore:backup", "restore:safety"], "restored site broken: the safety copy goes back");
+    assert.equal(broke[3].ok, false);
+    assert.equal(broke[3].rolled_back, true);
+    assert.match(broke[3].error, /didn't work \(https:\/\/x\/ returned HTTP 500\), so it was put back/);
+    assert.equal(broke[4], "0 temp files left");
+    assert.deepEqual(run(["https://x/ shows a critical error", null]), ["restore:backup", { ok: true, key: "sb:b.zip", checked: true, was_broken: true }, "0 temp files left"], "already broken: no safety copy, fixed by the restore");
+    const still = run(["https://x/ shows a critical error", "https://x/ shows a critical error"]);
+    assert.equal(still[1].ok, false);
+    assert.match(still[1].error, /still doesn't work.*wasn't working before/);
+    assert.deepEqual(run(["https://x/ unreachable: blocked", "https://x/ unreachable: blocked"])[1], { ok: true, key: "sb:b.zip", checked: false, note: "Couldn't check the site afterwards: https://x/ unreachable: blocked" }, "host blocks loopback: restored, unchecked");
+    assert.deepEqual(run([null], "$BADZIP = true;"), ["safety:both", "restore:backup", "restore:safety", "error: Extracting files failed (site put back as it was)", "0 temp files left"]);
+    assert.deepEqual(run([null], "$NOSPACE = true;"), ["error: Could not make a safety copy before restoring, so nothing was changed: disk full", "0 temp files left"]);
+  } finally {
+    execFileSync("rm", ["-rf", dir]);
+  }
+});
+
+test("connector database restore keeps the hub connection, activity log and job lock", () => {
+  const dir = execFileSync("mktemp", ["-d"]).toString().trim();
+  const harness = `
+    define('DIR', '${dir}'); define('WPCH_OPT', 'wpch_connection'); const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock']; $N = 0;
+    $O = ['wpch_connection' => ['secret' => 'new'], 'wpch_log' => ['today'], 'wpch_lock' => 999, 'blogname' => 'Now'];
+    function wpch_tmp($ext) { return DIR . '/t' . (++$GLOBALS['N']) . ".$ext"; }
+    function wpch_option($o) { return $GLOBALS['O'][$o] ?? false; }
+    function update_option($o, $v, $a = null) { $GLOBALS['O'][$o] = $v; }
+    function delete_option($o) { unset($GLOBALS['O'][$o]); }
+    function wpch_flush_option_cache($o) {}
+    function wpch_dump_db($f) { file_put_contents($f, 'now'); }
+    function wpch_import_db($f) { $GLOBALS['O'] = ['wpch_connection' => ['secret' => 'old'], 'wpch_log' => ['then'], 'wpch_lock' => 1, 'blogname' => 'Then']; }
+    $zip = DIR . '/b.zip'; $z = new ZipArchive(); $z->open($zip, ZipArchive::CREATE); $z->addFromString('wpch-db.sql', 'x'); $z->close();
+    $src = file_get_contents($argv[1]);
+    preg_match('/^function wpch_restore_db\\\\(.*?^}$/sm', $src, $m); eval($m[0]);
+    wpch_restore_db($zip);
+    echo json_encode($O);`;
+  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+  try {
+    assert.deepEqual(JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString()),
+      { wpch_connection: { secret: "new" }, wpch_log: ["today"], wpch_lock: 999, blogname: "Then" });
+  } finally {
+    execFileSync("rm", ["-rf", dir]);
+  }
+});

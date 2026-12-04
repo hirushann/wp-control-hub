@@ -14,6 +14,7 @@ export function reportDetail(r: Report) {
     : r.type === "status" ? [`${d.updates?.length ?? 0} updates pending`, d.info?.disk_free != null && `${bytes(d.info.disk_free)} disk free`, d.cleaned > 0 && `removed ${bytes(d.cleaned)} of leftover backup files`].filter(Boolean).join(" · ")
     : r.type === "scan" ? `${d.findings.length} findings`
     : r.type === "backup" ? `${bytes(d.size)} uploaded${scopeLabel[d.scope] ? ` (${scopeLabel[d.scope]})` : ""}`
+    : r.type === "restore" ? (d.checked ? (d.was_broken ? "Checked afterwards: the site works again" : "Checked afterwards: the site works") : d.note ?? "Not checked afterwards (connector older than 0.12.0)")
     : r.type === "connector" ? `Connector updated to ${d.version}`
     : r.type === "settings" ? Object.entries(d).map(([k, v]) => `${SETTINGS[k as Setting] ?? k} ${v ? "on" : "off"}`).join(", ")
     : r.type === "user" ? (d.action === "add" ? `Added ${d.login} as ${d.role}` : `Deleted ${d.login}`) : "";
