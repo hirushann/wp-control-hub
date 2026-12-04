@@ -162,7 +162,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
           sub={status ? `Checked ${ago(status.created_at)}` : "Run a check"} />
         <Kpi icon="archive" label="Last backup" tone={!backups.length ? "warn" : backupAge > 2 * DAY ? "warn" : "ok"}
           value={backups[0] ? ago(backups[0].created_at) : "Never"}
-          sub={backups[0] ? `${bytes(backups[0].size)} · ${backups.length} on Google Drive` : "Back up before making changes"} />
+          sub={backups[0] ? `${bytes(backups[0].size)} · ${backups.length} stored` : "Back up before making changes"} />
         <Kpi icon="users" label="Admin accounts" tone={!statusData ? "muted" : issues.length ? "warn" : "ok"}
           value={statusData ? `${statusData.admins.length} admin${statusData.admins.length === 1 ? "" : "s"}` : "Unknown"}
           sub={issues.length ? `${issues.length} warning${issues.length > 1 ? "s" : ""}` : statusData ? "As expected" : undefined} />
@@ -208,7 +208,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
             ) : <p className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400"><Badge tone="ok">Clean</Badge> No suspicious files found.</p>}
           </Card>
 
-          <Card title="Backups" action={<span className="text-xs text-zinc-500">{backups.length} on Google Drive</span>}>
+          <Card title="Backups" action={<span className="text-xs text-zinc-500">{backups.length} stored</span>}>
             {backups.length ? (
               <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
                 {backups.map((b) => (
@@ -394,7 +394,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
           </Card>
 
           <Card title="Remove site">
-            <p className={muted}>Removes it from this hub with its history. Its Google Drive backups and the WordPress plugin are left alone; deactivate the plugin on the site yourself.</p>
+            <p className={muted}>Removes it from this hub with its history. Its backups on the Storage Box and the WordPress plugin are left alone; deactivate the plugin on the site yourself.</p>
             <form action={deleteSite} className="mt-3">
               <input type="hidden" name="id" value={site.id} />
               <SubmitButton variant="danger" confirm={`Remove ${host(site.url)} from the hub? Its activity history here is deleted and can’t be restored.`}>Remove from hub</SubmitButton>

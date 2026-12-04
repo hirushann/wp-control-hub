@@ -49,7 +49,7 @@ export function BackupDialog({ siteId, action }: { siteId: string; action: (form
           <input type="hidden" name="cmd" value="backup" />
           <div>
             <h2 id="backup-title" className="font-semibold">Back up this site</h2>
-            <p className="mt-1 text-sm text-zinc-500">The backup is uploaded to Google Drive.</p>
+            <p className="mt-1 text-sm text-zinc-500">The backup is uploaded to the Storage Box.</p>
           </div>
           <fieldset className="space-y-2">
             <legend className="sr-only">What to back up</legend>

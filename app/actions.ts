@@ -166,7 +166,7 @@ export async function addSite(form: FormData) {
   redirect(`/?added=${fresh.length}&skipped=${skipped}`);
 }
 
-// forgets the site and its history here; its Google Drive backups and the WordPress plugin stay where they are
+// forgets the site and its history here; its stored backups and the WordPress plugin stay where they are
 export async function deleteSite(form: FormData) {
   const site = await siteFrom(form);
   await env().DB.batch([

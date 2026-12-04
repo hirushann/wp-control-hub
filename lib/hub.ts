@@ -564,6 +564,40 @@ export function readBackup(s: Storage, siteId: string, name: string, parts: numb
   return readable;
 }
 
+// Site → hub during a restore (GET /api/backup?file=<key>, signed like /api/report with the key as the body): the site's
+// own backup zip, from the Storage Box ("sb:<name>") or Google Drive (older backups). worker.ts answers this before Next:
+// Next/OpenNext read a streamed body faster than the site downloads it and the worker ran out of memory (128 MB) a third
+// of the way into a 511 MB backup, ending the download early as if it were complete.
+export async function backupDownload(env: Env, req: Request) {
+  const file = new URL(req.url).searchParams.get("file") ?? "";
+  const site = await getSite(env, req.headers.get("x-wpch-site") ?? "");
+  if (!site || !file || !(await verify(site.secret, req.headers.get("x-wpch-ts") ?? "", file, req.headers.get("x-wpch-sig") ?? ""))) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+  const backup = await siteBackup(env, site.id, file);
+  if (!backup) return new Response("Not found", { status: 404 });
+  if (file.startsWith("sb:")) {
+    const storage = await storageConfig(env);
+    if (!storage) return new Response("Backup storage isn't set up (Settings → Backup storage)", { status: 503 });
+    let body = readBackup(storage, site.id, file.slice(3), backup.parts ?? 1);
+    // a real Content-Length, so a download cut short is an error on the site instead of a broken zip
+    if (typeof FixedLengthStream !== "undefined" && backup.size > 0) {
+      const fixed = new FixedLengthStream(backup.size);
+      body.pipeTo(fixed.writable).catch(() => {});
+      body = fixed.readable;
+    }
+    return new Response(body, { headers: { "content-type": "application/zip" } });
+  }
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file)}?alt=media&supportsAllDrives=true`, {
+    headers: { authorization: `Bearer ${await driveToken(env)}` },
+  });
+  if (!res.ok) return new Response(`Google Drive: HTTP ${res.status}`, { status: 502 });
+  const headers = new Headers({ "content-type": "application/zip" });
+  const len = res.headers.get("content-length");
+  if (len) headers.set("content-length", len);
+  return new Response(res.body, { headers });
+}
+
 export async function restore(env: Env, site: Site, key: string) {
   if (!(await siteBackup(env, site.id, key))) throw new Error("Backup does not belong to this site");
   return queue(env, site, "restore", { key }, "Restore");

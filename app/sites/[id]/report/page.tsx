@@ -133,7 +133,7 @@ async function SiteReport({ params, searchParams }: { params: Promise<{ id: stri
             <Table head={["Date", "Contents", "Size"]} rows={s.backups.slice(0, 15).map((b) => [fmtDay(b.at), scopeLabel[b.scope] ?? b.scope, bytes(b.size)])}
               foot={s.backups.length > 15 ? `+ ${s.backups.length - 15} more` : undefined} />
           ) : <Empty>No backups in this period.</Empty>}
-          <p className="mt-3 text-xs text-zinc-500">Backups are stored off-site on Google Drive and can be restored at any time.</p>
+          <p className="mt-3 text-xs text-zinc-500">Backups are stored off-site and can be restored at any time.</p>
         </Section>
 
         <Section title="Security">
