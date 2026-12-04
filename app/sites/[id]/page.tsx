@@ -1,3 +1,4 @@
+import { reportDetail, scopeLabel } from "@/app/report-text";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import Link from "next/link";
 import { headers } from "next/headers";
@@ -6,7 +7,7 @@ import { Suspense } from "react";
 import { currentUser, deleteSite, manageUser, restoreBackup, runCommand, saveAllowedAdmins, setSiteOrg, toggleSetting } from "@/app/actions";
 import { AutoRefresh, BackupDialog, SubmitButton, Switch } from "@/app/buttons";
 import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Shell, Skeleton } from "@/app/ui";
-import { adminIssues, canSee, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures } from "@/lib/hub";
+import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures } from "@/lib/hub";
 
 export default function SitePage({ params, searchParams }: PageProps<"/sites/[id]">) {
   return (
@@ -19,7 +20,6 @@ export default function SitePage({ params, searchParams }: PageProps<"/sites/[id
 }
 
 const muted = "text-sm text-zinc-500";
-const scopeLabel: Record<string, string> = { db: "database only", files: "files only" };
 const DAY = 86_400_000;
 // ?error=<code>; fixed texts so a crafted link can't put its own words on the page
 const ERRORS: Record<string, string> = { move: "That move wasn’t allowed: you can only move sites between your own organizations." };
@@ -64,9 +64,10 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
   // jobs sent to the site that haven't reported back yet (backups of big sites take several minutes)
   const running = runningJobs(reports, now);
   const backupAge = backups[0] ? now - backups[0].created_at : Infinity;
+  const disk = diskSpace(info, backups[0]?.size);
 
   const { items: attention, tone } = siteAttention({
-    info, findings: findings.length, pending: updates.length, adminWarnings: issues.length, lastBackupAt: backups[0]?.created_at, now,
+    info, findings: findings.length, pending: updates.length, adminWarnings: issues.length, lastBackupAt: backups[0]?.created_at, now, lowDisk: disk.low,
   });
 
   return (
@@ -236,23 +237,13 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
               <div tabIndex={0} role="region" aria-label="Activity log" className="-mr-3 max-h-96 overflow-y-auto overscroll-contain pr-3 focus-visible:outline-2 focus-visible:outline-indigo-600">
               <ol className="relative space-y-4 before:absolute before:top-2 before:bottom-2 before:left-[3px] before:w-px before:bg-zinc-200 dark:before:bg-zinc-800">
                 {reports.map((r) => {
-                  const d = JSON.parse(r.data);
-                  const rolledBack = r.type === "update" && r.ok && d.rolled_back;
-                  const detail = !r.ok ? d.error
-                    : r.type === "queued" ? `${d.job} started`
-                    : r.type === "update" ? (rolledBack ? `Rolled back: ${d.reason}` : `${d.updated.length} updated${d.failed?.length ? `, ${d.failed.length} failed` : ""}`)
-                      + (d.failed?.length ? ` · ${d.failed.map((f: string) => `${f.split("/")[0]}: ${d.errors?.[f] ?? "no reason recorded (connector older than 0.5.1)"}`).join(" · ")}` : "")
-                    : r.type === "scan" ? `${d.findings.length} findings`
-                    : r.type === "backup" ? `${bytes(d.size)} uploaded${scopeLabel[d.scope] ? ` (${scopeLabel[d.scope]})` : ""}`
-                    : r.type === "connector" ? `Connector updated to ${d.version}`
-                    : r.type === "settings" ? Object.entries(d).map(([k, v]) => `${SETTINGS[k as Setting] ?? k} ${v ? "on" : "off"}`).join(", ")
-                    : r.type === "user" ? (d.action === "add" ? `Added ${d.login} as ${d.role}` : `Deleted ${d.login}`) : "";
+                  const { title, detail, dot } = reportDetail(r);
                   return (
                     <li key={r.id} className="relative flex gap-3 pl-0 text-sm">
-                      <span aria-hidden className={`relative mt-1.5 size-[7px] shrink-0 rounded-full ring-4 ring-white dark:ring-zinc-900 ${!r.ok ? "bg-red-500" : rolledBack ? "bg-amber-500" : r.type === "queued" ? "bg-indigo-500" : "bg-emerald-500"}`} />
+                      <span aria-hidden className={`relative mt-1.5 size-[7px] shrink-0 rounded-full ring-4 ring-white dark:ring-zinc-900 ${dot}`} />
                       <div className="min-w-0">
-                        <p><span className="font-medium capitalize">{r.type === "queued" ? "Started" : r.type}</span> <span className="text-zinc-500">· {fmtDate(r.created_at)}</span>{!r.ok && <span className="sr-only"> failed</span>}</p>
-                        {detail && <p className={`break-words ${!r.ok ? "text-red-600 dark:text-red-400" : "text-zinc-500"}`}>{String(detail).slice(0, 600)}</p>}
+                        <p><span className="font-medium">{title}</span> <span className="text-zinc-500">· {fmtDate(r.created_at)}</span>{!r.ok && <span className="sr-only"> failed</span>}</p>
+                        {detail && <p className={`break-words ${!r.ok ? "text-red-600 dark:text-red-400" : "text-zinc-500"}`}>{detail}</p>}
                       </div>
                     </li>
                   );
@@ -299,8 +290,11 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
                   ["Theme", info.theme],
                   ["Plugins", `${info.plugins_active} active of ${info.plugins_total}`],
                   ["Users", info.users],
+                  ["Website size", disk.used === null ? "update the connector to see" : `${disk.usedComplete ? "" : "at least "}${bytes(disk.used)}`],
                   ["Database", bytes(info.db_size)],
-                  ["Disk free", info.disk_free == null ? "unknown" : bytes(info.disk_free)],
+                  ["Disk free", disk.free === null ? "unknown" : disk.low
+                    ? <span className="text-red-600 dark:text-red-400" title={`A backup needs about ${bytes(disk.need)} free while it's made`}>{bytes(disk.free)} (backups need ~{bytes(disk.need)})</span>
+                    : `${bytes(disk.free)}${disk.total ? ` of ${bytes(disk.total)}` : ""}`],
                   ["HTTPS", info.https ? "Yes" : <Badge tone="bad">No</Badge>],
                   ["Search engines", info.indexing ? "Allowed" : <Badge tone="warn">Discouraged</Badge>],
                   ["Server", info.server || "unknown"],

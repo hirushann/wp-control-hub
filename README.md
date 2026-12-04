@@ -21,13 +21,14 @@ Both directions use HMAC-SHA256 with a per-site secret and a 5-minute timestamp 
 1. `npm install`
 2. `npx wrangler d1 create wp-control-hub` and put the `database_id` in `wrangler.jsonc`
 3. `npm run db:init`
-4. Backups: enable WebDAV on the Storage Box (Hetzner Robot → Storage Box → Settings), set `STORAGEBOX_URL`/`STORAGEBOX_USER` in `wrangler.jsonc` and the `STORAGEBOX_PASSWORD` secret. Google Drive (only to restore backups made before the switch): in Google Cloud Console enable the Drive API, create an OAuth client (type *Web application*, redirect URI `https://developers.google.com/oauthplayground`). Set the consent screen to *Internal* (Workspace) or *In production* — in *Testing* the refresh token expires after 7 days. In the [OAuth Playground](https://developers.google.com/oauthplayground) tick “Use your own OAuth credentials”, authorize scope `https://www.googleapis.com/auth/drive`, exchange for tokens and copy the refresh token. Put the backup folder's id in `GDRIVE_FOLDER_ID` in `wrangler.jsonc`.
-5. Secrets (dashboard → Workers → wp-control-hub → Settings → Variables and Secrets, type *Secret*): `ADMIN_PASSWORD`, `STORAGEBOX_PASSWORD`, and for old Drive backups `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`
+4. Backups: enable WebDAV on the Storage Box (Hetzner Robot → Storage Box → Settings), then sign in to the hub as a super admin and enter its address, username and password under **Settings → Backup storage**; “Connect & save” tests the login and only saves one that works. (Older setup: `STORAGEBOX_URL`/`STORAGEBOX_USER` in `wrangler.jsonc` plus the `STORAGEBOX_PASSWORD` secret still work while nothing is saved on the Settings page.) Google Drive (only to restore backups made before the switch): in Google Cloud Console enable the Drive API, create an OAuth client (type *Web application*, redirect URI `https://developers.google.com/oauthplayground`). Set the consent screen to *Internal* (Workspace) or *In production* — in *Testing* the refresh token expires after 7 days. In the [OAuth Playground](https://developers.google.com/oauthplayground) tick “Use your own OAuth credentials”, authorize scope `https://www.googleapis.com/auth/drive`, exchange for tokens and copy the refresh token. Put the backup folder's id in `GDRIVE_FOLDER_ID` in `wrangler.jsonc`.
+5. Secrets (dashboard → Workers → wp-control-hub → Settings → Variables and Secrets, type *Secret*): `ADMIN_PASSWORD`, and for old Drive backups `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`
 6. `npm run deploy`
 7. Sign in at `/login` with `ADMIN_PASSWORD`. The login check runs in `worker.ts` in front of every page and action
    (`/api/report` is left open; it checks each site's HMAC signature instead). Changing the password signs everyone out.
    Recommended: a Cloudflare WAF rate-limit rule on `POST /login`.
-8. Old backups are never deleted automatically: clean `wpch/<site id>/` on the Storage Box now and then.
+8. Optional, under **Settings**: **Schedule** (time zone, start time, backups with or without updates, how often backups, scans and update checks run) and **Backup retention** (keep every backup from the last N days, plus one about M days old; a site's newest backup always stays; deleted an hour before the backups). The cron fires every 30 minutes and runs what the schedule says is due; until a schedule is saved everything runs daily at 02:00 UTC with scans every second day, and until a retention rule is saved no backup is ever deleted. **Activity history** sets how long the hub keeps results (default 90 days; each site's latest result of every kind and the records of backups still stored are always kept). **Storage Box space** shows free space (read from the box, at most every 10 minutes), and used space once you pick the box size: over FTPS the box only reports what's free.
+9. Old backups are only deleted once a retention rule is saved (step 8); otherwise clean `wpch/<site id>/` on the Storage Box now and then.
 
 ## Adding a site
 
@@ -58,6 +59,11 @@ Each site's page shows its connection key to paste into WordPress → Settings �
 connector 0.6.0+ asks for its key every 15 minutes. A super admin opens **pairing** on the dashboard (24 h); the hub only answers
 for sites already added and never connected, and delivers the key to the site's own address with the one-time code the site
 sent, so only the real site can take it. Add many sites at once with "Add several sites at once"; remove one at the bottom of its page.
+
+Once connected, WordPress → Settings → Control Hub (connector 0.10.0+) lets the site's admins **back up now** (database,
+files or both) and **restore** one of the site's backups; the site asks the hub (`POST /api/site`, signed with the site
+key), and the hub runs it like a dashboard backup or restore, one at a time per site. The same page shows the activity log
+(last 200 entries) with a button to clear it.
 
 ## Organizations
 

@@ -42,3 +42,11 @@ CREATE TABLE IF NOT EXISTS settings (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
+-- what each site's running job is doing right now (connector 0.11.0+ sends it every ~10 s); one row per site, overwritten
+CREATE TABLE IF NOT EXISTS progress (
+  site_id TEXT PRIMARY KEY,
+  job TEXT NOT NULL,
+  step TEXT NOT NULL,
+  pct INTEGER, -- 0–100, NULL = no percentage for this step
+  updated_at INTEGER NOT NULL
+);

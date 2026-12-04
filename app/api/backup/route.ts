@@ -1,5 +1,5 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import { driveToken, type Env, getSite, readBackup, siteBackup, verify } from "@/lib/hub";
+import { driveToken, type Env, getSite, readBackup, siteBackup, storageConfig, verify } from "@/lib/hub";
 
 // Plugin → hub during a restore: streams the site's own backup zip from the Storage Box (key "sb:<name>"), or from Google Drive for older backups.
 // Signed like /api/report, with the file id as the signed body.
@@ -13,7 +13,9 @@ export async function GET(req: Request) {
   const backup = await siteBackup(env, site.id, file);
   if (!backup) return new Response("Not found", { status: 404 });
   if (file.startsWith("sb:")) {
-    return new Response(readBackup(env, site.id, file.slice(3), backup.parts ?? 1), {
+    const storage = await storageConfig(env);
+    if (!storage) return new Response("Backup storage isn't set up (Settings → Backup storage)", { status: 503 });
+    return new Response(readBackup(storage, site.id, file.slice(3), backup.parts ?? 1), {
       headers: { "content-type": "application/zip", "content-length": String(backup.size) },
     });
   }

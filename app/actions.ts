@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
+import { backup, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -310,4 +310,86 @@ export async function bulkCommand(form: FormData) {
     : !org || (org === "none" ? !s.org_id : s.org_id === org)));
   inBackground(targets.map((s) => queue(env(), s, cmd, undefined, JOBS[cmd])));
   redirect(`/?bulk=${cmd}&n=${targets.length}${org ? `&org=${encodeURIComponent(org)}` : ""}`);
+}
+
+// Settings → Backup storage. "Test" checks the typed login without saving; "Save" saves only a login that works,
+// so a typo can't break backups that run fine today. An empty password field keeps the saved password.
+export async function saveBackupStorage(form: FormData) {
+  await requireSuper();
+  const fail = (msg: string) => redirect(`/settings?error=${encodeURIComponent(msg)}`);
+  const protocol = form.get("protocol") === "ftps" ? "ftps" : "webdav";
+  const url = storageUrl(protocol, String(form.get("server") ?? ""));
+  const user = String(form.get("user") ?? "").trim();
+  if (!url) fail(protocol === "ftps"
+    ? "Server: the Storage Box’s address, e.g. u123456.your-storagebox.de (add :port only if it isn’t 21). SFTP isn’t supported; use FTPS."
+    : "Server: the Storage Box’s address, e.g. u123456.your-storagebox.de.");
+  if (!/^[\w.-]{1,64}$/.test(user)) fail("Username: e.g. u123456, or u123456-sub1 for a sub-account.");
+  // the saved password is only reused for the same server, so it can't be sent to a newly typed address
+  const saved = await storageConfig(env());
+  const password = String(form.get("password") ?? "") || (saved && new URL(saved.url).hostname === new URL(url!).hostname ? saved.password : "");
+  if (!password) fail("Enter the Storage Box password.");
+  const storage = { url: url!, user, password };
+  const problem = await testStorage(storage);
+  if (form.get("do") === "test") redirect(problem ? `/settings?error=${encodeURIComponent(problem)}` : "/settings?tested=1");
+  if (problem) fail(`Not saved. ${problem}`);
+  await saveStorage(env(), storage);
+  redirect("/settings?saved=1");
+}
+
+// Settings → Backup storage → Space: the Storage Box plan size ("" = don't know), used to work out used space
+export async function saveBoxSize(form: FormData) {
+  await requireSuper();
+  const v = Number(form.get("size"));
+  await putSetting(env(), BOX_SIZE_KEY, BOX_SIZES.includes(v) ? String(v) : "");
+  redirect("/settings?sized=1#space");
+}
+
+// Settings → Schedule: when checks, backups and scans run (runScheduled reads it every 30 minutes)
+export async function saveSchedule(form: FormData) {
+  await requireSuper();
+  const pick = <T extends string | number>(name: string, allowed: readonly T[], fallback: T): T => {
+    const v = String(form.get(name) ?? "");
+    return allowed.find((a) => String(a) === v) ?? fallback;
+  };
+  const tz = String(form.get("tz") ?? "");
+  if (!validTimeZone(tz)) redirect(`/settings?scheduleError=${encodeURIComponent("Pick a time zone from the list.")}#schedule`);
+  const schedule: Schedule = {
+    tz,
+    hour: pick("hour", Array.from({ length: 24 }, (_, i) => i), DEFAULT_SCHEDULE.hour),
+    checks: pick("checks", [1, 3, 6, 12, 24] as const, 24),
+    backup: pick("backup", ["update", "backup", "off"] as const, "update"),
+    backupEvery: pick("backupEvery", [1, 2, 7] as const, 1),
+    scan: pick("scan", [0, 1, 2, 7] as const, 2),
+    day: pick("day", [0, 1, 2, 3, 4, 5, 6], 0),
+  };
+  await putSetting(env(), SCHEDULE_KEY, JSON.stringify(schedule));
+  redirect("/settings?scheduled=1#schedule");
+}
+
+// Settings → Backup retention. "all" removes the rule: nothing is deleted.
+export async function saveRetention(form: FormData) {
+  await requireSuper();
+  if (form.get("mode") === "all") {
+    await env().DB.prepare("DELETE FROM settings WHERE k = ?").bind(RETENTION_KEY).run();
+    redirect("/settings?retained=1#retention");
+  }
+  const days = Number(form.get("days"));
+  const old = form.get("keepOld") ? Number(form.get("old")) : 0;
+  if (!Number.isInteger(days) || days < 1 || days > 365) redirect(`/settings?retentionError=${encodeURIComponent("Keep backups for 1 to 365 days.")}#retention`);
+  if (!Number.isInteger(old) || (old && (old <= days || old > 730))) redirect(`/settings?retentionError=${encodeURIComponent(`The older backup must be older than ${days} days, and at most 730 days.`)}#retention`);
+  await putSetting(env(), RETENTION_KEY, JSON.stringify({ days, old }));
+  redirect("/settings?retained=1#retention");
+}
+
+// Settings → Activity history: days to keep results, or "forever"
+export async function saveHistory(form: FormData) {
+  await requireSuper();
+  if (form.get("mode") === "forever") {
+    await putSetting(env(), HISTORY_KEY, "forever");
+    redirect("/settings?history=1#history");
+  }
+  const days = Number(form.get("days"));
+  if (!Number.isInteger(days) || days < 7 || days > 730) redirect(`/settings?historyError=${encodeURIComponent("Keep the history for 7 to 730 days.")}#history`);
+  await putSetting(env(), HISTORY_KEY, String(days));
+  redirect("/settings?history=1#history");
 }

@@ -1,4 +1,5 @@
 // relative imports only: worker.ts (cron) bundles this file outside Next
+import { FtpError, FtpsSession } from "./ftps.ts";
 export type Env = CloudflareEnv & { ADMIN_PASSWORD: string; GDRIVE_CLIENT_ID: string; GDRIVE_CLIENT_SECRET: string; GDRIVE_REFRESH_TOKEN: string; STORAGEBOX_URL: string; STORAGEBOX_USER: string; STORAGEBOX_PASSWORD: string; HUB_URL: string };
 export type Site = { id: string; url: string; secret: string; allowed_admins: string; created_at: number; org_id: string | null };
 export type Org = { id: string; name: string; created_at: number; sites: number };
@@ -6,7 +7,7 @@ export type Report = { id: number; site_id: string; type: string; ok: number; da
 
 export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings"];
 // connector plugin version this hub serves at /wp-control-hub.zip; must match the plugin header (checked in hub.test.ts)
-export const PLUGIN_VERSION = "0.8.1";
+export const PLUGIN_VERSION = "0.11.1";
 export type BackupScope = "both" | "db" | "files";
 const enc = new TextEncoder();
 
@@ -113,13 +114,20 @@ export async function sendCommand(env: Env, site: Site, cmd: string, args: Recor
   try {
     const res = await fetch(`${site.url.replace(/\/+$/, "")}/?rest_route=/wpch/v1/command`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-wpch-ts": ts, "x-wpch-sig": await sign(site.secret, ts, body) },
+      // a fixed User-Agent so a host's firewall or bot protection can be told to let the hub through
+      headers: { "content-type": "application/json", "user-agent": HUB_USER_AGENT, "x-wpch-ts": ts, "x-wpch-sig": await sign(site.secret, ts, body) },
       body,
       // one slow site mustn't hold up a bulk send (those run in waitUntil, which has a time budget)
       signal: AbortSignal.timeout(timeout),
     });
+    const text = await res.text();
     if (!res.ok) {
-      await insertReport(env, site.id, cmd, false, { error: describeFailure(res.status, await res.text()) });
+      await insertReport(env, site.id, cmd, false, { error: describeFailure(res.status, text) });
+      return false;
+    }
+    // HTTP 200 alone isn't enough: bot protection and caches answer 200 with their own page, and the job never starts
+    if (!commandAccepted(text)) {
+      await insertReport(env, site.id, cmd, false, { error: describeIntercepted(text) });
       return false;
     }
     return true;
@@ -195,6 +203,27 @@ const HINTS: Record<number, string> = {
 };
 
 // Readable reason for a non-2xx answer: the connector's own JSON message if there is one, else a hint plus the page's visible text.
+export const HUB_USER_AGENT = "WP-Control-Hub/1.0 (+connector)";
+
+// the connector answers {"running": cmd} or {"queued": cmd}; anything else means something else answered
+export function commandAccepted(body: string) {
+  try {
+    const j = JSON.parse(body);
+    return !!j && typeof j === "object" && (typeof j.running === "string" || typeof j.queued === "string");
+  } catch {
+    return false;
+  }
+}
+
+export function describeIntercepted(body: string) {
+  const challenge = /location\.reload|captcha|challenge|checking your browser|just a moment|bot protection/i.test(body);
+  const text = body.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  return (challenge
+    ? "The site didn't run the command: the host's bot protection answered with a challenge page instead of WordPress. Ask the host to let the hub through (path /?rest_route=/wpch/v1/, User-Agent " + HUB_USER_AGENT + ")."
+    : "The site didn't run the command: something other than the connector answered (a cache, firewall or another plugin).")
+    + (text ? ` (page says: “${text.slice(0, 120)}${text.length > 120 ? "…" : ""}”)` : "");
+}
+
 export function describeFailure(status: number, body: string) {
   try {
     const msg = JSON.parse(body)?.message;
@@ -227,16 +256,21 @@ export async function backup(env: Env, site: Site, update: boolean, only?: strin
   if (update) scope = "both";
   const name = `${host(site.url)}_${new Date().toISOString().replace(/[:.]/g, "-")}${scope === "both" ? "" : `_${scope}`}.zip`;
   // no backup → no update either; say why in Activity instead of failing silently
-  if (!env.STORAGEBOX_PASSWORD) return insertReport(env, site.id, "backup", false, { error: `Backup storage isn't set up (STORAGEBOX_PASSWORD secret missing)${update ? " (updates skipped)" : ""}` });
+  if (!(await storageConfig(env))) {
+    await insertReport(env, site.id, "backup", false, { error: `Backup storage isn't set up (Settings → Backup storage)${update ? " (updates skipped)" : ""}` });
+    return false;
+  }
   const upload = { url: `${env.HUB_URL}/api/store`, name, ...(await uploadTicket(site, name)) };
-  await queue(env, site, "backup", { name, upload, update, scope, ...(only && { only }) },
+  return queue(env, site, "backup", { name, upload, update, scope, ...(only && { only }) },
     update ? "Backup & update" : scope === "db" ? "Database backup" : scope === "files" ? "Files backup" : "Backup", update ? "update" : "backup");
 }
 
 // send a command and log that it started, so pages show it running until the site reports back.
 // kind = the report type that means it finished
 export async function queue(env: Env, site: Site, cmd: string, args: Record<string, unknown> | undefined, job: string, kind = cmd, timeout?: number) {
-  if (await sendCommand(env, site, cmd, args, timeout)) await insertReport(env, site.id, "queued", true, { job, kind });
+  const sent = await sendCommand(env, site, cmd, args, timeout);
+  if (sent) await insertReport(env, site.id, "queued", true, { job, kind });
+  return sent;
 }
 
 const JOB_TIMEOUT = 30 * 60_000; // no reply by then: assume the site never ran it
@@ -247,13 +281,116 @@ const finishes = (kind: string | undefined, r: Report) =>
     // "Backup & update" ends at the backup report when the backup failed or there was nothing to update
     || (kind === "update" && r.type === "backup" && (!r.ok || !JSON.parse(r.data).update));
 
-// started jobs with no result yet, oldest first; reports in any order
-export function runningJobs(reports: Report[], now: number) {
+export type Progress = { site_id: string; job: string; step: string; pct: number | null; updated_at: number };
+const PROGRESS_FRESH = 10 * 60_000; // a site sending progress within this is still working, however long the job takes
+
+// started jobs with no result yet, oldest first; reports in any order.
+// With `progress`, a job past JOB_TIMEOUT still counts while its site keeps sending progress (big backups take hours).
+export function runningJobs(reports: Report[], now: number, progress?: Map<string, Progress>) {
+  const alive = (q: Report) => {
+    if (now - q.created_at < JOB_TIMEOUT) return true;
+    const p = progress?.get(q.site_id);
+    return Boolean(p && p.updated_at > q.created_at && now - p.updated_at < PROGRESS_FRESH);
+  };
   return reports
-    .filter((q) => q.type === "queued" && now - q.created_at < JOB_TIMEOUT)
+    .filter((q) => q.type === "queued" && alive(q))
     .map((q) => ({ ...q, ...(JSON.parse(q.data) as { job: string; kind?: string }) }))
     .filter((q) => !reports.some((r) => r.site_id === q.site_id && r.id > q.id && finishes(q.kind, r)))
     .sort((a, b) => a.id - b.id);
+}
+
+export async function saveProgress(env: Env, siteId: string, d: { job?: unknown; step?: unknown; pct?: unknown }, now = Date.now()) {
+  const pct = typeof d.pct === "number" && Number.isFinite(d.pct) ? Math.max(0, Math.min(100, Math.round(d.pct))) : null;
+  await env.DB.prepare(
+    "INSERT INTO progress (site_id, job, step, pct, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(site_id) DO UPDATE SET job = excluded.job, step = excluded.step, pct = excluded.pct, updated_at = excluded.updated_at",
+  ).bind(siteId, String(d.job ?? "").slice(0, 40), String(d.step ?? "").slice(0, 200), pct, now).run();
+}
+
+// For the Activity page: jobs running now, with what their site last said it was doing.
+export async function activity(env: Env, now = Date.now()) {
+  const [{ results: recent }, { results: progress }] = await Promise.all([
+    env.DB.prepare("SELECT * FROM reports WHERE created_at > ?").bind(now - 86_400_000).all<Report>(),
+    env.DB.prepare("SELECT * FROM progress WHERE updated_at > ?").bind(now - 86_400_000).all<Progress>(),
+  ]);
+  const bySite = new Map(progress.map((p) => [p.site_id, p]));
+  const running = runningJobs(recent, now, bySite).map((j) => {
+    const p = bySite.get(j.site_id);
+    return { ...j, progress: p && p.updated_at >= j.created_at ? p : null };
+  });
+  return { running };
+}
+
+/* ---------- Activity history: how long results are kept (Settings → Activity history) ----------
+   Unset = 90 days. Older results are deleted nightly, except what pages still need: each site's latest result of every
+   kind (and latest success and failure), and the records of backups still on the storage, so they stay restorable. */
+
+export const HISTORY_KEY = "history_days";
+export const DEFAULT_HISTORY_DAYS = 90;
+
+// days to keep; null = keep forever
+export async function getHistoryDays(env: Env): Promise<number | null> {
+  const saved = await getSetting(env, HISTORY_KEY);
+  if (saved === null) return DEFAULT_HISTORY_DAYS;
+  return saved === "forever" ? null : Number(saved) || DEFAULT_HISTORY_DAYS;
+}
+
+export async function pruneHistory(env: Env, now = Date.now()) {
+  const days = await getHistoryDays(env);
+  if (days === null) return 0;
+  const res = await env.DB.prepare(
+    `DELETE FROM reports WHERE created_at < ?
+       AND NOT (type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL)
+       AND id NOT IN (SELECT MAX(id) FROM reports GROUP BY site_id, type, ok)`,
+  ).bind(now - days * 86_400_000).run();
+  await env.DB.prepare("DELETE FROM progress WHERE updated_at < ?").bind(now - 7 * 86_400_000).run();
+  return res.meta?.changes ?? 0;
+}
+
+export async function historyStats(env: Env) {
+  return (await env.DB.prepare("SELECT COUNT(*) n, MIN(created_at) oldest FROM reports").first<{ n: number; oldest: number | null }>()) ?? { n: 0, oldest: null };
+}
+
+// Activity page filters: what kind of job, which result, how far back, which sites
+export const ACTIVITY_KINDS = {
+  status: { label: "Update checks", types: ["status"] },
+  scan: { label: "Malware scans", types: ["scan"] },
+  backup: { label: "Backups", types: ["backup"] },
+  update: { label: "Updates", types: ["update"] },
+  restore: { label: "Restores", types: ["restore"] },
+  connector: { label: "Connector updates", types: ["connector"] },
+  admin: { label: "Users & site settings", types: ["user", "settings"] },
+  queued: { label: "Jobs started", types: ["queued"] },
+} as const;
+export type ActivityKind = keyof typeof ACTIVITY_KINDS;
+export type ActivityFilter = { siteIds?: string[]; kind?: ActivityKind; result?: "ok" | "failed"; since?: number; before?: number; limit?: number };
+
+// newest first; one more than `limit` is fetched to tell whether older results exist
+export async function activityLog(env: Env, f: ActivityFilter) {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  if (f.siteIds) {
+    if (!f.siteIds.length) return { reports: [] as Report[], more: false };
+    where.push(`site_id IN (${f.siteIds.map(() => "?").join(",")})`);
+    args.push(...f.siteIds);
+  }
+  if (f.kind) {
+    const types = ACTIVITY_KINDS[f.kind].types;
+    where.push(`type IN (${types.map(() => "?").join(",")})`);
+    args.push(...types);
+  }
+  if (f.result) where.push(`ok = ${f.result === "ok" ? 1 : 0}`);
+  if (f.since) {
+    where.push("created_at >= ?");
+    args.push(f.since);
+  }
+  if (f.before) {
+    where.push("id < ?");
+    args.push(f.before);
+  }
+  const limit = f.limit ?? 100;
+  const { results } = await env.DB.prepare(`SELECT * FROM reports${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC LIMIT ?`)
+    .bind(...args, limit + 1).all<Report>();
+  return { reports: results.slice(0, limit), more: results.length > limit };
 }
 
 export async function recentReports(env: Env, now: number) {
@@ -285,12 +422,12 @@ export const connectorVersion = (status?: Report) => (status?.ok ? (JSON.parse(s
 // key = Drive file id; only ids this site reported as its own backups
 // the backup this site reported under this key, or null: sites can only restore their own backups
 export async function siteBackup(env: Env, siteId: string, key: string) {
-  const row = await env.DB.prepare("SELECT data FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 AND json_extract(data, '$.key') = ?")
+  const row = await env.DB.prepare("SELECT data FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') = ?")
     .bind(siteId, key).first<{ data: string }>();
   return row ? (JSON.parse(row.data) as { key: string; size: number; parts?: number }) : null;
 }
 
-/* ---------- Backup storage: Hetzner Storage Box over WebDAV ----------
+/* ---------- Backup storage: Hetzner Storage Box over WebDAV or FTPS ----------
    Its password stays in the hub; a site gets a one-time ticket for one backup name and sends the zip here in pieces
    (Cloudflare caps a request at 100 MB). Pieces live at wpch/<site id>/<name>.p001, .p002, … and restores stream them back joined.
    Backups made before the switch (key = a Google Drive file id) still restore from Drive. */
@@ -305,30 +442,122 @@ export async function ticketOk(site: Site, name: string, exp: string, tok: strin
   return /^\d+$/.test(exp) && Number(exp) > now / 1000 && safeEqual(await sign(site.secret, exp, `store:${site.id}:${name}`), tok);
 }
 
-const sbAuth = (env: Env) => ({ authorization: `Basic ${btoa(`${env.STORAGEBOX_USER}:${env.STORAGEBOX_PASSWORD}`)}` });
-const sbUrl = (env: Env, path: string) => `${env.STORAGEBOX_URL.replace(/\/+$/, "")}/${path}`;
+// Where backups go: a WebDAV (https://…) or FTPS (ftps://host:port) address + login. Saved on the Settings page
+// (D1 "storagebox"); hubs set up before that page fall back to the STORAGEBOX_URL/STORAGEBOX_USER vars and the
+// STORAGEBOX_PASSWORD secret (WebDAV).
+export type Protocol = "webdav" | "ftps";
+export type Storage = { url: string; user: string; password: string };
+export const STORAGE_KEY = "storagebox";
+export const storageProtocol = (s: Pick<Storage, "url">): Protocol => (s.url.startsWith("ftps://") ? "ftps" : "webdav");
+
+export async function storageConfig(env: Env): Promise<Storage | null> {
+  const saved = await getSetting(env, STORAGE_KEY);
+  const s: Storage = saved ? JSON.parse(saved) : { url: env.STORAGEBOX_URL ?? "", user: env.STORAGEBOX_USER ?? "", password: env.STORAGEBOX_PASSWORD ?? "" };
+  return s.url && s.user && s.password ? s : null;
+}
+
+export const saveStorage = (env: Env, s: Storage) => putSetting(env, STORAGE_KEY, JSON.stringify(s));
+
+// The server field as typed ("u1.your-storagebox.de", with or without a scheme or port) → the stored address; null = not usable.
+// WebDAV: "https://u1.your-storagebox.de[/path]". FTPS: "ftps://u1.your-storagebox.de:21" (explicit TLS, never plain FTP).
+// SFTP isn't offered: it needs an SSH client, which the hub doesn't have.
+export function storageUrl(protocol: Protocol, input: string) {
+  const raw = input.trim();
+  if (!raw || /^sftp:/i.test(raw)) return null;
+  try {
+    const u = new URL(`${protocol === "ftps" ? "ftps" : "https"}://${raw.replace(/^[a-z]+:\/\//i, "")}`);
+    if (!u.hostname || u.username || u.password || u.search || u.hash) return null;
+    if (protocol === "webdav") return (u.origin + u.pathname).replace(/\/+$/, "");
+    if (u.pathname !== "/" && u.pathname !== "") return null;
+    return `ftps://${u.hostname}:${u.port || 21}`;
+  } catch {
+    return null;
+  }
+}
+
+const ftpsLogin = (s: Storage) => {
+  const u = new URL(s.url);
+  return { host: u.hostname, port: Number(u.port || 21), user: s.user, password: s.password };
+};
+
+// Logs in and writes, then deletes, a tiny file in wpch/, the folder backups go to. null = works, else why not.
+export async function testStorage(s: Storage) {
+  const host = new URL(s.url).host;
+  if (storageProtocol(s) === "ftps") {
+    let ftp: FtpsSession | undefined;
+    try {
+      ftp = await FtpsSession.open(ftpsLogin(s));
+      await ftp.mkdirs("wpch");
+      await ftp.upload("wpch/.hub-test", new Blob(["ok"]).stream());
+      await ftp.delete("wpch/.hub-test").catch(() => {});
+      return null;
+    } catch (e) {
+      return e instanceof FtpError ? e.message : `Can't reach ${host} over FTPS: ${e instanceof Error ? e.message : String(e)}`;
+    } finally {
+      await ftp?.close();
+    }
+  }
+  const opts = (method: string, body?: string) => ({ method, headers: sbAuth(s), body, signal: AbortSignal.timeout(15_000) });
+  try {
+    await fetch(sbUrl(s, "wpch/"), opts("MKCOL")); // 201 made, 405 already there
+    const res = await fetch(sbUrl(s, "wpch/.hub-test"), opts("PUT", "ok"));
+    if (res.status === 401 || res.status === 403) return `The Storage Box refused the login (HTTP ${res.status}): check the username and password, and that WebDAV is turned on for this box.`;
+    if (!res.ok) return `The Storage Box refused a test file: HTTP ${res.status}.`;
+    await fetch(sbUrl(s, "wpch/.hub-test"), opts("DELETE")).catch(() => {});
+    return null;
+  } catch (e) {
+    return `Can't reach ${host}: ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+const sbAuth = (s: Storage) => ({ authorization: `Basic ${btoa(`${s.user}:${s.password}`)}` });
+const sbUrl = (s: Storage, path: string) => `${s.url.replace(/\/+$/, "")}/${path}`;
 export const backupPart = (siteId: string, name: string, part: number) => `wpch/${siteId}/${name}.p${String(part).padStart(3, "0")}`;
 
 export async function storePart(env: Env, siteId: string, name: string, part: number, body: ReadableStream, length: number | null) {
+  const s = await storageConfig(env);
+  if (!s) throw new Error("Backup storage isn't set up (Settings → Backup storage)");
+  if (storageProtocol(s) === "ftps") {
+    const ftp = await FtpsSession.open(ftpsLogin(s));
+    try {
+      await ftp.mkdirs(`wpch/${siteId}`);
+      await ftp.upload(backupPart(siteId, name, part), body);
+    } catch (e) {
+      throw new Error(`Backup storage refused piece ${part}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      await ftp.close();
+    }
+    return;
+  }
   // 405 = folder already there
-  for (const dir of ["wpch/", `wpch/${siteId}/`]) await fetch(sbUrl(env, dir), { method: "MKCOL", headers: sbAuth(env) });
+  for (const dir of ["wpch/", `wpch/${siteId}/`]) await fetch(sbUrl(s, dir), { method: "MKCOL", headers: sbAuth(s) });
   let stream = body;
   if (length !== null) { // WebDAV wants a length; keep streaming instead of buffering up to 100 MB
     const fixed = new FixedLengthStream(length);
     body.pipeTo(fixed.writable).catch(() => {});
     stream = fixed.readable;
   }
-  const res = await fetch(sbUrl(env, backupPart(siteId, name, part)), { method: "PUT", headers: sbAuth(env), body: stream });
+  const res = await fetch(sbUrl(s, backupPart(siteId, name, part)), { method: "PUT", headers: sbAuth(s), body: stream });
   if (!res.ok) throw new Error(`Backup storage refused piece ${part}: HTTP ${res.status}`);
 }
 
-export function readBackup(env: Env, siteId: string, name: string, parts: number) {
-  const { readable, writable } = new TransformStream();
+// the backup's pieces joined back into one zip stream
+export function readBackup(s: Storage, siteId: string, name: string, parts: number) {
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   (async () => {
-    for (let i = 1; i <= parts; i++) {
-      const res = await fetch(sbUrl(env, backupPart(siteId, name, i)), { headers: sbAuth(env) });
-      if (!res.ok || !res.body) throw new Error(`Backup storage: piece ${i} HTTP ${res.status}`);
-      await res.body.pipeTo(writable, { preventClose: true });
+    if (storageProtocol(s) === "ftps") {
+      const ftp = await FtpsSession.open(ftpsLogin(s));
+      try {
+        for (let i = 1; i <= parts; i++) await ftp.download(backupPart(siteId, name, i), writable);
+      } finally {
+        await ftp.close();
+      }
+    } else {
+      for (let i = 1; i <= parts; i++) {
+        const res = await fetch(sbUrl(s, backupPart(siteId, name, i)), { headers: sbAuth(s) });
+        if (!res.ok || !res.body) throw new Error(`Backup storage: piece ${i} HTTP ${res.status}`);
+        await res.body.pipeTo(writable, { preventClose: true });
+      }
     }
     await writable.close();
   })().catch((e) => writable.abort(e));
@@ -337,24 +566,267 @@ export function readBackup(env: Env, siteId: string, name: string, parts: number
 
 export async function restore(env: Env, site: Site, key: string) {
   if (!(await siteBackup(env, site.id, key))) throw new Error("Backup does not belong to this site");
-  await queue(env, site, "restore", { key }, "Restore");
+  return queue(env, site, "restore", { key }, "Restore");
+}
+
+// Settings → Control Hub on the site asks for these (signed like /api/report): its backup list, a backup now, a restore.
+// One heavy job at a time, like the dashboard; the site's own lock is the second line of defence.
+export type SiteAction = { action: "list" } | { action: "backup"; scope?: BackupScope } | { action: "restore"; key: string };
+
+export async function siteAction(env: Env, site: Site, req: SiteAction, now = Date.now()): Promise<{ status: number; body: Record<string, unknown> }> {
+  if (req.action === "list") {
+    const backups = (await siteBackups(env, site.id)).map((b) => ({ key: b.key, name: b.name ?? b.key, size: b.size, scope: b.scope ?? "both", update: Boolean(b.update), created_at: b.created_at }));
+    return { status: 200, body: { backups } };
+  }
+  if (req.action !== "backup" && req.action !== "restore") return { status: 400, body: { error: "Unknown action" } };
+  const busy = runningJobs(await recentReports(env, now), now).find((j) => j.site_id === site.id && ["backup", "update", "restore"].includes(j.kind ?? ""));
+  if (busy) return { status: 409, body: { error: `${busy.job} is still running for this site; try again when it has finished.` } };
+  if (req.action === "backup") {
+    const scope: BackupScope = req.scope === "db" || req.scope === "files" ? req.scope : "both";
+    if (!(await storageConfig(env))) return { status: 503, body: { error: "The hub has no backup storage set up yet." } };
+    if (!(await backup(env, site, false, undefined, scope))) return { status: 502, body: { error: "The hub couldn't reach this site to start the backup; see the site's Activity on the hub." } };
+    return { status: 202, body: { started: "backup", scope } };
+  }
+  if (typeof req.key !== "string" || !(await siteBackup(env, site.id, req.key))) return { status: 404, body: { error: "That backup isn't one of this site's." } };
+  if (!(await restore(env, site, req.key))) return { status: 502, body: { error: "The hub couldn't reach this site to start the restore; see the site's Activity on the hub." } };
+  return { status: 202, body: { started: "restore" } };
 }
 
 const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 
 export const JOBS = { status: "Checking for updates", scan: "Malware scan" } as const;
 
-export async function runDaily(env: Env, now = Date.now()) {
+/* ---------- Schedule: what runs when, set under Settings → Schedule ----------
+   The cron fires every 30 minutes (wrangler.jsonc); each tick works out the hour in the chosen time zone and runs
+   what's due. Half-hour ticks so zones like Asia/Colombo (UTC+5:30) start on their own hour. */
+
+export type Every = 1 | 2 | 7; // days; 7 = weekly on `day`
+export type Schedule = {
+  tz: string;
+  hour: number; // 0–23, local start time for backups and scans
+  checks: 1 | 3 | 6 | 12 | 24; // hours between update checks (24 = at the start time)
+  backup: "update" | "backup" | "off"; // back up & install updates / back up only / nothing
+  backupEvery: Every;
+  scan: Every | 0; // 0 = off
+  day: number; // 0 = Sunday … 6 = Saturday, for weekly runs
+};
+export const SCHEDULE_KEY = "schedule";
+// what the hub did before this setting existed
+export const DEFAULT_SCHEDULE: Schedule = { tz: "UTC", hour: 2, checks: 24, backup: "update", backupEvery: 1, scan: 2, day: 0 };
+
+export async function getSchedule(env: Env): Promise<Schedule> {
+  const saved = await getSetting(env, SCHEDULE_KEY);
+  return saved ? { ...DEFAULT_SCHEDULE, ...(JSON.parse(saved) as Partial<Schedule>) } : DEFAULT_SCHEDULE;
+}
+
+export function validTimeZone(tz: string) {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// the local date and time of an instant in `tz`; dayNo counts local days, so "every 2 days" flips at local midnight
+export function localTime(tz: string, at: number) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", weekday: "short" })
+      .formatToParts(at).map((p) => [p.type, p.value]),
+  );
+  const [y, m, d] = [Number(parts.year), Number(parts.month), Number(parts.day)];
+  return { hour: Number(parts.hour) % 24, minute: Number(parts.minute), weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday), dayNo: Date.UTC(y, m - 1, d) / 86_400_000 };
+}
+
+const onDay = (every: Every, day: number, t: ReturnType<typeof localTime>) => (every === 7 ? t.weekday === day : t.dayNo % every === 0);
+
+// which jobs a tick at `at` starts; only the tick in the first half of the hour counts
+export function dueJobs(s: Schedule, at: number) {
+  const t = localTime(s.tz, at);
+  const none = { check: false, backup: false, scan: false, prune: false };
+  if (t.minute >= 30) return none;
+  const start = t.hour === s.hour;
+  return {
+    check: (t.hour - s.hour + 24) % s.checks === 0,
+    backup: start && s.backup !== "off" && onDay(s.backupEvery, s.day, t),
+    scan: start && s.scan !== 0 && onDay(s.scan, s.day, t),
+    // an hour before the backups, so the space is free before new ones arrive
+    prune: t.hour === (s.hour + 23) % 24,
+  };
+}
+
+// when `job` next starts after `from` (for the settings page); null = never
+export function nextRun(s: Schedule, job: "check" | "backup" | "scan", from: number) {
+  const first = Math.ceil(from / 1_800_000) * 1_800_000;
+  for (let at = first; at < from + 15 * 86_400_000; at += 1_800_000) if (dueJobs(s, at)[job]) return at;
+  return null;
+}
+
+export async function runScheduled(env: Env, at = Date.now()) {
+  const s = await getSchedule(env);
+  const due = dueJobs(s, at);
+  if (due.prune) {
+    await pruneBackups(env, at).catch((e) => console.error("prune", e));
+    await pruneHistory(env, at).catch((e) => console.error("history", e));
+  }
+  if (!due.check && !due.backup && !due.scan) return;
   const { results: sites } = await env.DB.prepare("SELECT * FROM sites").all<Site>();
-  const scanDay = Math.floor(now / 86_400_000) % 2 === 0; // every 2nd day
   // shortcut: one fetch per command per site; Workers paid plan allows 1000 subrequests (~300 sites), shard the loop beyond that
   await Promise.allSettled(
     sites.map(async (site) => {
-      await queue(env, site, "status", undefined, JOBS.status);
-      await backup(env, site, true);
-      if (scanDay) await queue(env, site, "scan", undefined, JOBS.scan);
+      if (due.check) await queue(env, site, "status", undefined, JOBS.status);
+      if (due.backup) await backup(env, site, s.backup === "update");
+      if (due.scan) await queue(env, site, "scan", undefined, JOBS.scan);
     }),
   );
+}
+
+/* ---------- Retention: which backups to delete from the storage ----------
+   Keep each site's backups from the last `days` days (and always its newest, even if the site stopped backing up),
+   plus (old > 0) one long-term copy: the newest backup at least `old` days old, or, while none is that old yet, the
+   oldest one, which will become it. Without a saved rule nothing is deleted. */
+
+export type Retention = { days: number; old: number };
+export const RETENTION_KEY = "retention";
+
+export async function getRetention(env: Env): Promise<Retention | null> {
+  const saved = await getSetting(env, RETENTION_KEY);
+  const r = saved ? (JSON.parse(saved) as Partial<Retention>) : null;
+  return r && Number(r.days) >= 1 ? { days: Number(r.days), old: Number(r.old) || 0 } : null; // anything else: keep everything
+}
+
+type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number };
+
+// backups newest first → the ones to delete
+export function expiredBackups<T extends { created_at: number }>(backups: T[], r: Retention, now: number): T[] {
+  const rest = backups.slice(1).filter((b) => now - b.created_at >= r.days * 86_400_000);
+  if (!r.old || !rest.length) return rest;
+  const longTerm = rest.find((b) => now - b.created_at >= r.old * 86_400_000) ?? rest[rest.length - 1];
+  return rest.filter((b) => b !== longTerm);
+}
+
+async function deleteStored(s: Storage, items: StoredBackup[], deleted: (b: StoredBackup) => Promise<void>) {
+  const ftp = storageProtocol(s) === "ftps" ? await FtpsSession.open(ftpsLogin(s)) : null;
+  try {
+    for (const b of items) {
+      try {
+        for (let i = 1; i <= b.parts; i++) {
+          const path = backupPart(b.site_id, b.name, i);
+          if (ftp) await ftp.delete(path).catch((e) => { if (!(e instanceof FtpError && e.code === 550)) throw e; }); // 550: already gone
+          else {
+            const res = await fetch(sbUrl(s, path), { method: "DELETE", headers: sbAuth(s) });
+            if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+          }
+        }
+        await deleted(b);
+      } catch (e) {
+        console.error(`prune ${b.name}`, e); // left listed; tried again next time
+      }
+    }
+  } finally {
+    await ftp?.close();
+  }
+}
+
+/* Storage Box space. FTPS only reports free bytes (AVBL); WebDAV may report free and used (RFC 4331 quota properties).
+   Neither says the box's size, so the admin picks the plan on Settings ("storagebox_size", bytes); used = size − free.
+   The reading is cached for 10 minutes ("storagebox_space") so opening Settings doesn't log in every time. */
+export const BOX_SIZE_KEY = "storagebox_size";
+const SPACE_KEY = "storagebox_space";
+export const BOX_SIZES = [1e12, 5e12, 10e12, 20e12]; // Hetzner BX11, BX21, BX31, BX41
+export type BoxSpace = { free: number | null; used: number | null; at: number; error?: string };
+
+export async function readSpace(s: Storage): Promise<{ free: number | null; used: number | null }> {
+  if (storageProtocol(s) === "ftps") {
+    const ftp = await FtpsSession.open(ftpsLogin(s));
+    try {
+      return { free: await ftp.available(), used: null };
+    } finally {
+      await ftp.close();
+    }
+  }
+  const res = await fetch(`${s.url.replace(/\/+$/, "")}/`, {
+    method: "PROPFIND",
+    headers: { ...sbAuth(s), depth: "0", "content-type": "application/xml" },
+    body: '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:quota-available-bytes/><d:quota-used-bytes/></d:prop></d:propfind>',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const xml = await res.text();
+  const prop = (name: string) => {
+    const v = xml.match(new RegExp(`<(?:\\w+:)?${name}[^>]*>\\s*(\\d+)\\s*<`))?.[1];
+    return v === undefined ? null : Number(v);
+  };
+  return { free: prop("quota-available-bytes"), used: prop("quota-used-bytes") };
+}
+
+export async function boxSpace(env: Env, s: Storage, now = Date.now(), maxAge = 10 * 60_000): Promise<BoxSpace> {
+  const cached = await getSetting(env, SPACE_KEY);
+  const last = cached ? (JSON.parse(cached) as BoxSpace & { url?: string }) : null;
+  if (last && last.url === s.url && now - last.at < maxAge) return last;
+  let space: BoxSpace;
+  try {
+    space = { ...(await readSpace(s)), at: now };
+  } catch (e) {
+    // keep showing the last good numbers, marked with why they're old
+    const error = e instanceof Error ? e.message : String(e);
+    return last && last.url === s.url ? { ...last, error } : { free: null, used: null, at: now, error };
+  }
+  await putSetting(env, SPACE_KEY, JSON.stringify({ ...space, url: s.url }));
+  return space;
+}
+
+export async function getBoxSize(env: Env) {
+  const n = Number(await getSetting(env, BOX_SIZE_KEY));
+  return n > 0 ? n : null;
+}
+
+// total, used and free from what the box reported plus the picked size; null where unknown
+export function spaceSummary(space: Pick<BoxSpace, "free" | "used">, size: number | null) {
+  const { free } = space;
+  const total = size ?? (space.used !== null && free !== null ? space.used + free : null);
+  const used = space.used ?? (total !== null && free !== null ? Math.max(0, total - free) : null);
+  const pct = total && used !== null ? Math.min(100, Math.round((used / total) * 100)) : null;
+  return { total, used, free, pct, low: free !== null && total !== null && free < total * 0.1 };
+}
+
+// what the storage holds now, and what the retention rule `r` would delete at the next clean-up
+export async function storedBackupStats(env: Env, r: Retention | null, now = Date.now()) {
+  const { results } = await env.DB.prepare(
+    "SELECT site_id, created_at, json_extract(data, '$.size') size FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' ORDER BY id DESC",
+  ).all<{ site_id: string; created_at: number; size: number }>();
+  const bySite = new Map<string, typeof results>();
+  for (const row of results) bySite.set(row.site_id, [...(bySite.get(row.site_id) ?? []), row]);
+  const expired = r ? [...bySite.values()].flatMap((list) => expiredBackups(list, r, now)) : [];
+  const sum = (l: typeof results) => l.reduce((t, b) => t + (Number(b.size) || 0), 0);
+  return { count: results.length, size: sum(results), sites: bySite.size, expired: expired.length, expiredSize: sum(expired) };
+}
+
+// deletes expired backups of every site from the storage and hides them from the lists; returns how many went
+export async function pruneBackups(env: Env, now = Date.now()) {
+  const [r, s] = await Promise.all([getRetention(env), storageConfig(env)]);
+  if (!r || !s) return 0;
+  const { results } = await env.DB.prepare(
+    "SELECT id, site_id, data, created_at FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' ORDER BY id DESC",
+  ).all<{ id: number; site_id: string; data: string; created_at: number }>();
+  // a restore may be reading an old backup right now: leave that site for the next run
+  const restoring = new Set(runningJobs(await recentReports(env, now), now).filter((j) => j.kind === "restore").map((j) => j.site_id));
+  const bySite = new Map<string, StoredBackup[]>();
+  for (const row of results) {
+    const d = JSON.parse(row.data) as { key: string; parts?: number };
+    const list = bySite.get(row.site_id) ?? [];
+    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1 });
+    bySite.set(row.site_id, list);
+  }
+  const expired = [...bySite].filter(([site]) => !restoring.has(site)).flatMap(([, list]) => expiredBackups(list, r, now));
+  let n = 0;
+  if (expired.length) {
+    await deleteStored(s, expired, async (b) => {
+      await env.DB.prepare("UPDATE reports SET data = json_set(data, '$.deleted', ?) WHERE id = ?").bind(now, b.id).run();
+      n++;
+    });
+  }
+  return n;
 }
 
 // The one access rule for sites: super admins and unrestricted managers see all, the rest only their organizations'.
@@ -403,7 +875,7 @@ export async function siteReportsSince(env: Env, siteId: string, since: number) 
 
 export async function siteBackups(env: Env, siteId: string) {
   const { results } = await env.DB.prepare(
-    "SELECT * FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 ORDER BY id DESC LIMIT 60",
+    "SELECT * FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL ORDER BY id DESC LIMIT 60",
   )
     .bind(siteId)
     .all<Report>();
@@ -473,11 +945,13 @@ export function summarize(reports: Report[]) {
 export function siteAttention(a: {
   info?: { https?: boolean; indexing?: boolean; maintenance?: boolean; debug?: boolean };
   findings: number; pending: number; adminWarnings: number; lastBackupAt?: number; failedJobs?: number; failedUpdates?: number; now: number;
+  lowDisk?: boolean;
 }) {
   const bad = [
     a.findings && `${a.findings} suspicious file${a.findings > 1 ? "s" : ""}`,
     a.info && a.info.https === false && "HTTPS is off",
     a.failedJobs && `${a.failedJobs} failed job${a.failedJobs > 1 ? "s" : ""}`,
+    a.lowDisk && "Not enough free disk for a backup",
   ];
   const warn = [
     (a.lastBackupAt ? a.now - a.lastBackupAt > 2 * 86_400_000 && "No backup in 2 days" : "Never backed up"),
@@ -492,8 +966,20 @@ export function siteAttention(a: {
   return { items: [...b, ...w], tone: (b.length ? "bad" : w.length ? "warn" : "ok") as "bad" | "warn" | "ok" };
 }
 
-// newest successful backup per site
+// newest successful backup per site: when, and how big (SQLite takes the other columns from the MAX row)
 export async function lastBackups(env: Env) {
-  const { results } = await env.DB.prepare("SELECT site_id, MAX(created_at) at FROM reports WHERE type = 'backup' AND ok = 1 GROUP BY site_id").all<{ site_id: string; at: number }>();
-  return new Map(results.map((r) => [r.site_id, r.at]));
+  const { results } = await env.DB.prepare("SELECT site_id, MAX(created_at) at, json_extract(data, '$.size') size FROM reports WHERE type = 'backup' AND ok = 1 GROUP BY site_id").all<{ site_id: string; at: number; size: number | null }>();
+  return new Map(results.map((r) => [r.site_id, { at: r.at, size: Number(r.size) || 0 }]));
+}
+
+export type DiskInfo = { disk_free?: number | null; disk_total?: number | null; db_size?: number; files_size?: { bytes: number; complete: boolean } };
+
+// A backup first builds the whole zip on the site's own disk, next to a database export: it needs about the last
+// backup's size plus the database free (estimated from the site's size before its first backup), with 10% to spare.
+export function diskSpace(info: DiskInfo | undefined, lastBackupSize = 0) {
+  const free = info?.disk_free ?? null;
+  const used = info?.files_size ? info.files_size.bytes + (info.db_size ?? 0) : null;
+  const need = Math.round(((lastBackupSize || used || 0) + (info?.db_size ?? 0)) * 1.1);
+  const low = free !== null && need > 0 && free < need;
+  return { free, total: info?.disk_total ?? null, used, usedComplete: info?.files_size?.complete ?? true, need, low };
 }

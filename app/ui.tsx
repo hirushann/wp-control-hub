@@ -147,8 +147,10 @@ async function MainNav() {
   return (
     <nav aria-label="Main" className="flex items-center gap-1 overflow-x-auto text-sm">
       <NavLink href="/">Sites</NavLink>
+      <NavLink href="/activity">Activity</NavLink>
       {me?.role === "super" && <NavLink href="/organizations">Organizations</NavLink>}
       {me?.role === "super" && <NavLink href="/team">Team</NavLink>}
+      {me?.role === "super" && <NavLink href="/settings">Settings</NavLink>}
     </nav>
   );
 }

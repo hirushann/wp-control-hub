@@ -4,20 +4,52 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { addSite, bulkCommand, currentUser, setPairing, updateAllConnectors } from "./actions";
 import { AutoRefresh, BulkBar, SubmitButton } from "./buttons";
-import { ago, Badge, Card, fmtDate, host, Icon, inputClass, Kpi, Running, Shell, Skeleton, type Tone } from "./ui";
-import { adminIssues, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention } from "@/lib/hub";
+import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Running, Shell, Skeleton, type Tone } from "./ui";
+import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention } from "@/lib/hub";
 
 export default function Home({ searchParams }: PageProps<"/">) {
   return (
     <Shell>
       <div className="mb-6">
         <h1 className="text-2xl font-semibold tracking-tight">Sites</h1>
-        <p className="mt-1 text-sm text-zinc-500">Daily checks and backups run at 02:00 UTC. Malware scans run every second day.</p>
+        <Suspense fallback={<p className="mt-1 h-5" />}>
+          <ScheduleNote />
+        </Suspense>
       </div>
       <Suspense fallback={<Skeleton rows={4} />}>
         <Sites searchParams={searchParams} />
       </Suspense>
     </Shell>
+  );
+}
+
+const EVERY = { 1: "every day", 2: "every 2 days", 7: "weekly" } as const;
+
+// one line on what runs when (Settings → Schedule)
+async function ScheduleNote() {
+  await connection();
+  const s = await getSchedule(getCloudflareContext().env as Env);
+  const at = `${String(s.hour).padStart(2, "0")}:00 ${s.tz.replace(/_/g, " ")}`;
+  const day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][s.day];
+  const often = (e: 1 | 2 | 7) => (e === 7 ? `every ${day}` : EVERY[e]);
+  const parts = [
+    s.backup === "off" ? "Scheduled backups are off" : `${s.backup === "update" ? "Backups and updates" : "Backups"} run ${often(s.backupEvery)} at ${at}`,
+    s.scan ? `malware scans ${often(s.scan)}` : "malware scans are off",
+    s.checks === 24 ? "update checks daily" : `update checks every ${s.checks === 1 ? "hour" : `${s.checks} hours`}`,
+  ];
+  return <p className="mt-1 text-sm text-zinc-500">{parts.join("; ")}.</p>;
+}
+
+// "1.2 GB used · 48.0 GB free"; red when a backup wouldn't fit
+function DiskCell({ disk }: { disk: ReturnType<typeof diskSpace> }) {
+  if (disk.free === null && disk.used === null) return <Muted>Unknown</Muted>;
+  const title = disk.low ? `A backup needs about ${bytes(disk.need)} free on the site's server while it's made` : undefined;
+  return (
+    <span className="tabular-nums" title={title}>
+      {disk.used !== null && <span className="text-zinc-600 dark:text-zinc-400">{disk.usedComplete ? "" : "≥ "}{bytes(disk.used)} used</span>}
+      {disk.used !== null && disk.free !== null && <span className="text-zinc-400"> · </span>}
+      {disk.free !== null && <span className={disk.low ? "font-medium text-red-600 dark:text-red-400" : "text-zinc-600 dark:text-zinc-400"}>{bytes(disk.free)} free</span>}
+    </span>
   );
 }
 
@@ -113,13 +145,15 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
     const issues = adminIssues(s, status, max);
     // a job whose latest run failed (an older failure fixed by a later success doesn't count)
     const failedJobs = ["status", "scan", "update", "backup", "restore", "connector"].filter((t) => r(t) && !r(t)!.ok).length;
-    const lastBackupAt = backups.get(s.id);
+    const lastBackup = backups.get(s.id);
+    const lastBackupAt = lastBackup?.at;
+    const disk = diskSpace(st?.info, lastBackup?.size);
     // still-pending updates whose latest attempt failed
     const lastUpdate = r("update");
     const fails = updateFailures(lastUpdate ? [lastUpdate] : []);
     const failedUpdates = (st?.updates ?? []).filter((u: { id?: string }) => u.id && fails.has(u.id)).length;
-    const attention = siteAttention({ info: st?.info, findings, pending, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now });
-    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, attention, connector: connectorVersion(status), name: st?.info?.name as string | undefined, org: s.org_id ? orgNames.get(s.org_id) : undefined };
+    const attention = siteAttention({ info: st?.info, findings, pending, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now, lowDisk: disk.low });
+    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, connector: connectorVersion(status), name: st?.info?.name as string | undefined, org: s.org_id ? orgNames.get(s.org_id) : undefined };
   });
   // connector updates apply to every site, whatever the filter
   const outdated = allRows.filter((x) => !!x.connector && x.connector !== PLUGIN_VERSION).length;
@@ -191,7 +225,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
           <thead className="bg-zinc-50/70 text-xs text-zinc-500 dark:bg-zinc-800/40">
             <tr>
               <th className="w-10 py-2.5 pl-5"><span className="sr-only">Select</span></th>
-              {["Site", ...(showOrg ? ["Organization"] : []), "Health", "Security", "Updates", "Last backup", "WordPress"].map((h) => <th key={h} className="px-5 py-2.5 font-medium">{h}</th>)}
+              {["Site", ...(showOrg ? ["Organization"] : []), "Health", "Security", "Updates", "Last backup", "Disk", "WordPress"].map((h) => <th key={h} className="px-5 py-2.5 font-medium">{h}</th>)}
               <th className="px-5 py-2.5"><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
@@ -209,6 +243,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
                 <td className="px-5 py-3.5">{!x.scan ? <Muted>Not scanned</Muted> : !x.scan.ok ? <Badge tone="bad">Scan failed</Badge> : x.findings ? <Badge tone="bad">{x.findings} finding{x.findings > 1 ? "s" : ""}</Badge> : <Badge tone="ok">Clean</Badge>}</td>
                 <td className="px-5 py-3.5"><span className="flex flex-wrap gap-1.5">{!x.st ? <Muted>Unknown</Muted> : x.pending ? <Badge tone="warn">{x.pending} pending</Badge> : <Badge tone="ok">Up to date</Badge>}{x.failedUpdates > 0 && <Badge tone="bad">{x.failedUpdates} failed</Badge>}</span></td>
                 <td className="px-5 py-3.5">{x.lastBackupAt ? <span className={now - x.lastBackupAt > 2 * 86_400_000 ? "text-amber-700 dark:text-amber-400" : ""}>{ago(x.lastBackupAt)}</span> : <Muted>Never</Muted>}</td>
+                <td className="px-5 py-3.5"><DiskCell disk={x.disk} /></td>
                 <td className="px-5 py-3.5 tabular-nums text-zinc-600 dark:text-zinc-400">{x.st?.wp ?? "–"}</td>
                 <td className="px-5 py-3.5 text-right"><ReportLink id={x.s.id} name={x.name ?? host(x.s.url)} /></td>
               </tr>
@@ -231,6 +266,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
                 {x.pending > 0 && <Badge tone="warn">{x.pending} pending</Badge>}
                 {x.failedUpdates > 0 && <Badge tone="bad">{x.failedUpdates} update{x.failedUpdates > 1 ? "s" : ""} failed</Badge>}
                 <Badge tone="muted">Backup {ago(x.lastBackupAt)}</Badge>
+                {x.disk.free !== null && <Badge tone={x.disk.low ? "bad" : "muted"}>{bytes(x.disk.free)} free</Badge>}
               </div>
               <ReportLink id={x.s.id} name={x.name ?? host(x.s.url)} />
             </li>

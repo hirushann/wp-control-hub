@@ -13,7 +13,7 @@
     { "binding": "DB", "database_name": "wp-control-hub", "database_id": "a402e357-f0d1-45f2-94e8-b2d98b00e4aa" }
   ],
   // daily at 02:00 UTC: status + backup/update every day, malware scan every 2nd day
-  "triggers": { "crons": ["0 2 * * *"] },
+  "triggers": { "crons": ["*/30 * * * *"] }, // runScheduled works out what is due (Settings → Schedule)
   "vars": {
     "MAX_ADMINS": "3",
     "HUB_URL": "https://wp-control-hub.dayz-solutions-account.workers.dev",
