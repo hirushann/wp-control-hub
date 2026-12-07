@@ -768,7 +768,7 @@ export async function getRetention(env: Env): Promise<Retention | null> {
   return r && Number(r.days) >= 1 ? { days: Number(r.days), old: Number(r.old) || 0 } : null; // anything else: keep everything
 }
 
-type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number };
+type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number; size?: number };
 
 // backups newest first → the ones to delete
 export function expiredBackups<T extends { created_at: number }>(backups: T[], r: Retention, now: number): T[] {
@@ -876,30 +876,87 @@ export async function storedBackupStats(env: Env, r: Retention | null, now = Dat
 }
 
 // deletes expired backups of every site from the storage and hides them from the lists; returns how many went
-export async function pruneBackups(env: Env, now = Date.now()) {
-  const [r, s] = await Promise.all([getRetention(env), storageConfig(env)]);
-  if (!r || !s) return 0;
+// every backup still on the Storage Box, per site, newest first; plus the sites a restore may be reading from right now
+async function storedBySite(env: Env, now: number) {
   const { results } = await env.DB.prepare(
     "SELECT id, site_id, data, created_at FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' ORDER BY id DESC",
   ).all<{ id: number; site_id: string; data: string; created_at: number }>();
-  // a restore may be reading an old backup right now: leave that site for the next run
   const restoring = new Set(runningJobs(await recentReports(env, now), now).filter((j) => j.kind === "restore").map((j) => j.site_id));
   const bySite = new Map<string, StoredBackup[]>();
   for (const row of results) {
-    const d = JSON.parse(row.data) as { key: string; parts?: number };
+    const d = JSON.parse(row.data) as { key: string; parts?: number; size?: number };
     const list = bySite.get(row.site_id) ?? [];
-    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1 });
+    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1, size: Number(d.size) || 0 });
     bySite.set(row.site_id, list);
   }
-  const expired = [...bySite].filter(([site]) => !restoring.has(site)).flatMap(([, list]) => expiredBackups(list, r, now));
-  let n = 0;
-  if (expired.length) {
-    await deleteStored(s, expired, async (b) => {
-      await env.DB.prepare("UPDATE reports SET data = json_set(data, '$.deleted', ?) WHERE id = ?").bind(now, b.id).run();
-      n++;
-    });
+  return { bySite, restoring };
+}
+
+// deletes the pieces from the storage, then hides each backup from the lists; returns how many went and their size
+// error: the storage couldn't be reached at all (the ones already deleted still count)
+async function deleteBackups(env: Env, s: Storage, items: StoredBackup[], now: number) {
+  let n = 0, size = 0, error: string | undefined;
+  if (items.length) {
+    try {
+      await deleteStored(s, items, async (b) => {
+        await env.DB.prepare("UPDATE reports SET data = json_set(data, '$.deleted', ?) WHERE id = ?").bind(now, b.id).run();
+        n++;
+        size += b.size ?? 0;
+      });
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      console.error("delete backups", e);
+    }
   }
-  return n;
+  return { n, size, error };
+}
+
+export async function pruneBackups(env: Env, now = Date.now()) {
+  const [r, s] = await Promise.all([getRetention(env), storageConfig(env)]);
+  if (!r || !s) return 0;
+  // a restore may be reading an old backup right now: leave that site for the next run
+  const { bySite, restoring } = await storedBySite(env, now);
+  const expired = [...bySite].filter(([site]) => !restoring.has(site)).flatMap(([, list]) => expiredBackups(list, r, now));
+  return (await deleteBackups(env, s, expired, now)).n;
+}
+
+/* Settings → Delete backups: every backup made in [from, to) (ms, UTC), of all sites. A site's newest backup is always
+   kept, like retention does, so no site is left without one; sites being restored right now are skipped. */
+export async function backupsBetween(env: Env, from: number, to: number, now = Date.now()) {
+  const { bySite, restoring } = await storedBySite(env, now);
+  const matching: StoredBackup[] = [];
+  let keptNewest = 0, skippedRestoring = 0;
+  for (const [site, list] of bySite) {
+    const inRange = list.filter((b) => b.created_at >= from && b.created_at < to);
+    if (!inRange.length) continue;
+    if (restoring.has(site)) { skippedRestoring += inRange.length; continue; }
+    const deletable = inRange.filter((b) => b !== list[0]);
+    keptNewest += inRange.length - deletable.length;
+    matching.push(...deletable);
+  }
+  matching.sort((a, b) => b.created_at - a.created_at);
+  return { backups: matching, size: matching.reduce((t, b) => t + (b.size ?? 0), 0), sites: new Set(matching.map((b) => b.site_id)).size, keptNewest, skippedRestoring };
+}
+
+export async function deleteBackupsBetween(env: Env, from: number, to: number, now = Date.now()) {
+  const s = await storageConfig(env);
+  if (!s) throw new Error("Backup storage isn't set up (Settings → Backup storage)");
+  const { backups } = await backupsBetween(env, from, to, now);
+  const done = await deleteBackups(env, s, backups, now);
+  return { ...done, failed: backups.length - done.n };
+}
+
+// "2026-11" → that month; "2026-11-03".."2026-11-20" → those days, both included. UTC. null = not a valid choice.
+export function deleteRange(f: { mode?: string; month?: string; from?: string; to?: string }) {
+  const day = (v?: string) => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) ? Date.parse(`${v}T00:00:00Z`) : null);
+  if (f.mode === "month") {
+    const m = f.month?.match(/^(\d{4})-(\d{2})$/);
+    if (!m || Number(m[2]) < 1 || Number(m[2]) > 12) return null;
+    return { from: Date.UTC(Number(m[1]), Number(m[2]) - 1, 1), to: Date.UTC(Number(m[1]), Number(m[2]), 1) };
+  }
+  const from = day(f.from), to = day(f.to);
+  if (from === null || to === null || to < from) return null;
+  return { from, to: to + 86_400_000 };
 }
 
 // The one access rule for sites: super admins and unrestricted managers see all, the rest only their organizations'.

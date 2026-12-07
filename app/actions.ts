@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -341,6 +341,19 @@ export async function saveBoxSize(form: FormData) {
   const v = Number(form.get("size"));
   await putSetting(env(), BOX_SIZE_KEY, BOX_SIZES.includes(v) ? String(v) : "");
   redirect("/settings?sized=1#space");
+}
+
+// Settings → Delete backups: deletes the backups of all sites made in the chosen month or date range (each site's
+// newest backup always stays). Needs the "can't be brought back" box ticked; the page showed the list first.
+export async function deleteBackupsInRange(form: FormData) {
+  await requireSuper();
+  const f = { mode: String(form.get("delMode") ?? ""), month: String(form.get("delMonth") ?? ""), from: String(form.get("delFrom") ?? ""), to: String(form.get("delTo") ?? "") };
+  const back = new URLSearchParams({ del: "1", delMode: f.mode, delMonth: f.month, delFrom: f.from, delTo: f.to });
+  const range = deleteRange(f);
+  if (!range) redirect(`/settings?${back}&delError=${encodeURIComponent("Pick a month, or a start and end date.")}#delete`);
+  if (form.get("sure") !== "on") redirect(`/settings?${back}&delError=${encodeURIComponent("Tick the box to confirm: deleted backups can’t be brought back.")}#delete`);
+  const r = await deleteBackupsBetween(env(), range!.from, range!.to);
+  redirect(`/settings?deleted=${r.n}&deletedSize=${r.size}&deleteFailed=${r.failed}${r.error ? `&deleteError=${encodeURIComponent(r.error)}` : ""}#delete`);
 }
 
 // Settings → Schedule: when checks, backups and scans run (runScheduled reads it every 30 minutes)

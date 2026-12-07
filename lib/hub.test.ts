@@ -1076,3 +1076,29 @@ test("sending to many sites: one queue message per site, then at most 5 at once"
   assert.deepEqual(sent.map((m) => m.site), ["a", "b"]);
   assert.deepEqual(sent[0].steps, [{ cmd: "status", job: "Checking for updates" }, { backup: true, update: true }]);
 });
+
+test("delete backups by month or date range: UTC days, both ends included, a site's newest always stays", async () => {
+  const { backupsBetween, deleteRange } = await import("./hub.ts");
+  assert.deepEqual(deleteRange({ mode: "month", month: "2026-11" }), { from: Date.UTC(2026, 10, 1), to: Date.UTC(2026, 11, 1) });
+  assert.deepEqual(deleteRange({ mode: "month", month: "2026-12" }), { from: Date.UTC(2026, 11, 1), to: Date.UTC(2027, 0, 1) }, "December runs into next year");
+  assert.deepEqual(deleteRange({ mode: "range", from: "2026-11-03", to: "2026-11-03" }), { from: Date.UTC(2026, 10, 3), to: Date.UTC(2026, 10, 4) }, "one day");
+  assert.equal(deleteRange({ mode: "range", from: "2026-11-10", to: "2026-11-03" }), null, "end before start");
+  assert.equal(deleteRange({ mode: "range", from: "2026-11-10" }), null);
+  assert.equal(deleteRange({ mode: "month", month: "2026-13" }), null);
+
+  const day = (d: number) => Date.UTC(2026, 10, d, 2);
+  const row = (id: number, site: string, d: number) => ({ id, site_id: site, created_at: day(d), data: JSON.stringify({ key: `sb:${site}-${d}.zip`, parts: 2, size: 100 }) });
+  // newest first, as the hub lists them; s2's only backups are both in November
+  const rows = [row(6, "s1", 30), row(5, "s2", 20), row(4, "s1", 15), row(3, "s1", 5), row(2, "s2", 2), row(1, "s1", 1)];
+  const env = { DB: { prepare: (sql: string) => ({
+    all: async () => ({ results: sql.includes("LIKE 'sb:%'") ? rows : [] }),
+    bind: () => ({ all: async () => ({ results: [] }) }),
+  }) } } as unknown as Env;
+  const nov = await backupsBetween(env, Date.UTC(2026, 10, 1), Date.UTC(2026, 11, 1), day(30) + 3_600_000);
+  assert.deepEqual(nov.backups.map((b) => b.id), [4, 3, 2, 1], "s1's newest (30 Nov) and s2's newest (20 Nov) stay");
+  assert.equal(nov.keptNewest, 2);
+  assert.equal(nov.size, 400);
+  assert.equal(nov.sites, 2);
+  const early = await backupsBetween(env, Date.UTC(2026, 10, 1), Date.UTC(2026, 10, 6), day(30));
+  assert.deepEqual(early.backups.map((b) => b.id), [3, 2, 1], "1–5 November");
+});

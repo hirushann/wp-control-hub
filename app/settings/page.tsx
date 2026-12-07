@@ -1,11 +1,11 @@
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { currentUser, saveBackupStorage, saveBoxSize, saveHistory, saveRetention, saveSchedule } from "@/app/actions";
+import { currentUser, deleteBackupsInRange, saveBackupStorage, saveBoxSize, saveHistory, saveRetention, saveSchedule } from "@/app/actions";
 import { SubmitButton } from "@/app/buttons";
 import { Badge, bytes, Card, fmtDate, fmtDay, inputClass, Shell, Skeleton } from "@/app/ui";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { connection } from "next/server";
-import { BOX_SIZES, boxSpace, type Env, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
+import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
 
 export const metadata = { title: "Settings · WP Control Hub" };
 
@@ -165,6 +165,14 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
         </Card>
       </section>
 
+      {storage && (
+        <section id="delete" className="scroll-mt-20 lg:col-span-2">
+          <Suspense fallback={<Card title="Delete backups"><Skeleton rows={2} /></Card>}>
+            <DeleteCard sp={sp} />
+          </Suspense>
+        </section>
+      )}
+
       <section id="history" className="scroll-mt-20 lg:col-span-2">
         <Card title="Activity history" action={<Badge tone="muted">{historyDays === null ? "Kept forever" : `Kept ${historyDays} days`}</Badge>}>
           {sp.historyError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">{String(sp.historyError)}</p>}
@@ -299,6 +307,110 @@ async function SpaceCard({ storage, hub, sized }: { storage: Storage; hub: { cou
       <p className="mt-3 text-xs text-zinc-500">
         {storageProtocol(storage) === "ftps" ? "Over FTPS the box only tells the hub its free space, so used space is worked out from the size picked here." : "Read from the box over WebDAV."}
         {" "}Checked {fmtDate(space.at)}; refreshed at most every 10 minutes. Used space includes Hetzner snapshots and files that didn’t come from this hub.
+      </p>
+    </Card>
+  );
+}
+
+type SP = Awaited<PageProps<"/settings">["searchParams"]>;
+const one = (v: SP[string]) => (Array.isArray(v) ? v[0] : v) ?? "";
+
+// pick a month or a date range → "Show backups" lists what would go → tick the box → delete
+async function DeleteCard({ sp }: { sp: SP }) {
+  const env = getCloudflareContext().env as Env;
+  const f = { mode: one(sp.delMode) || "month", month: one(sp.delMonth), from: one(sp.delFrom), to: one(sp.delTo) };
+  const range = sp.del ? deleteRange(f) : null;
+  const [found, sites] = range ? await Promise.all([backupsBetween(env, range.from, range.to), getSites(env)]) : [null, []];
+  const hostOf = new Map(sites.map((x) => [x.id, x.url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "")]));
+  const deleted = sp.deleted !== undefined ? Number(one(sp.deleted)) : null;
+  const failed = Number(one(sp.deleteFailed) || 0);
+  const option = "flex cursor-pointer items-start gap-3 rounded-lg border border-zinc-200 p-3 has-checked:border-indigo-600 has-checked:bg-indigo-50/60 dark:border-zinc-700 dark:has-checked:border-indigo-400 dark:has-checked:bg-indigo-500/10";
+  const label = range ? (f.mode === "month"
+    ? new Date(range.from).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" })
+    : `${fmtDay(range.from)} – ${fmtDay(range.to - 86_400_000)}`) : "";
+  const hidden = (
+    <>
+      <input type="hidden" name="delMode" value={f.mode} />
+      <input type="hidden" name="delMonth" value={f.month} />
+      <input type="hidden" name="delFrom" value={f.from} />
+      <input type="hidden" name="delTo" value={f.to} />
+    </>
+  );
+  return (
+    <Card title="Delete backups">
+      {deleted !== null && (
+        <p role="status" className={`mb-4 rounded-lg px-3 py-2 text-sm ${failed > 0 ? "bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300" : "bg-emerald-50 text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300"}`}>
+          Deleted {deleted} {deleted === 1 ? "backup" : "backups"}{deleted > 0 && ` (${bytes(Number(one(sp.deletedSize)))})`} from the Storage Box.
+          {failed > 0 && ` ${failed} couldn’t be deleted right now and are still listed; try again later.`}
+          {sp.deleteError && ` The Storage Box couldn’t be reached: ${one(sp.deleteError)}`}
+        </p>
+      )}
+      {sp.delError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">{one(sp.delError)}</p>}
+      {sp.del && !range && !sp.delError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">Pick a month, or a start and end date (the end can’t be before the start).</p>}
+      <form method="get" action="/settings#delete" className="group/del space-y-4">
+        <input type="hidden" name="del" value="1" />
+        <fieldset className="grid gap-2 sm:grid-cols-2">
+          <legend className="sr-only">Which backups</legend>
+          <label className={option}>
+            <input type="radio" name="delMode" value="month" defaultChecked={f.mode !== "range"} className="mt-0.5 accent-indigo-600" />
+            <span><span className="block text-sm font-medium">A month</span><span className="block text-xs text-zinc-500">Every backup made in that month.</span></span>
+          </label>
+          <label className={option}>
+            <input type="radio" name="delMode" value="range" defaultChecked={f.mode === "range"} className="mt-0.5 accent-indigo-600" />
+            <span><span className="block text-sm font-medium">Date range</span><span className="block text-xs text-zinc-500">From one day to another, both included.</span></span>
+          </label>
+        </fieldset>
+        <div className="max-w-xs space-y-1.5 group-has-[input[value=range]:checked]/del:hidden">
+          <label htmlFor="delMonth" className="block text-sm font-medium">Month</label>
+          <input id="delMonth" name="delMonth" type="month" defaultValue={f.month} className={inputClass} />
+        </div>
+        <div className="hidden gap-4 group-has-[input[value=range]:checked]/del:grid sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <label htmlFor="delFrom" className="block text-sm font-medium">From</label>
+            <input id="delFrom" name="delFrom" type="date" defaultValue={f.from} className={inputClass} />
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="delTo" className="block text-sm font-medium">To</label>
+            <input id="delTo" name="delTo" type="date" defaultValue={f.to} className={inputClass} />
+          </div>
+        </div>
+        <SubmitButton>Show backups</SubmitButton>
+      </form>
+
+      {found && (
+        <div className="mt-5 border-t border-zinc-200 pt-5 dark:border-zinc-800">
+          {found.backups.length === 0 ? (
+            <p className="text-sm text-zinc-600 dark:text-zinc-400">No backups to delete from {label}.{found.keptNewest > 0 && ` ${found.keptNewest} are a site’s newest backup, which is always kept.`}</p>
+          ) : (
+            <>
+              <p className="mb-3 text-sm text-zinc-600 dark:text-zinc-400">
+                <span className="font-medium text-zinc-900 dark:text-zinc-100">{found.backups.length} backups ({bytes(found.size)})</span> of {found.sites} {found.sites === 1 ? "site" : "sites"} from {label}.
+                {found.keptNewest > 0 && ` ${found.keptNewest} more ${found.keptNewest === 1 ? "is a site’s" : "are sites’"} newest backup and ${found.keptNewest === 1 ? "stays" : "stay"}.`}
+                {found.skippedRestoring > 0 && ` ${found.skippedRestoring} of a site being restored right now are skipped.`}
+              </p>
+              <ul className="mb-4 max-h-64 divide-y divide-zinc-100 overflow-y-auto rounded-lg border border-zinc-200 text-sm dark:divide-zinc-800 dark:border-zinc-800">
+                {found.backups.map((b) => (
+                  <li key={b.id} className="flex justify-between gap-3 px-3 py-1.5">
+                    <span className="truncate">{hostOf.get(b.site_id) ?? b.site_id}</span>
+                    <span className="shrink-0 tabular-nums text-zinc-500">{fmtDate(b.created_at)} · {bytes(b.size ?? 0)}</span>
+                  </li>
+                ))}
+              </ul>
+              <form action={deleteBackupsInRange} className="space-y-3">
+                {hidden}
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" name="sure" required className="mt-0.5 accent-red-600" />
+                  <span>Delete these {found.backups.length} backups from the Storage Box. They can’t be brought back.</span>
+                </label>
+                <SubmitButton variant="danger">Delete {found.backups.length} backups</SubmitButton>
+              </form>
+            </>
+          )}
+        </div>
+      )}
+      <p className="mt-4 text-xs text-zinc-500">
+        Dates are in UTC and cover all sites. Each site’s newest backup is always kept, so no site is left without one.
+        Only backups made by this hub are deleted; other files on the Storage Box are left alone.
       </p>
     </Card>
   );
