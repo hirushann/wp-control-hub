@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -192,6 +192,25 @@ export async function setSiteOrg(form: FormData) {
   refresh();
 }
 
+// the site's hosting company, set by hand ("" = recognise it from the server's hostname again)
+export async function setSiteHost(form: FormData) {
+  const site = await siteFrom(form);
+  await env().DB.prepare("UPDATE sites SET host = ? WHERE id = ?").bind(cleanHostName(form.get("host")) || null, site.id).run();
+  refresh();
+}
+
+// dashboard bulk bar: the same for every ticked site
+export async function bulkSetHost(form: FormData) {
+  const [sites, me] = await Promise.all([getSites(env()), currentUser()]);
+  const ticked = new Set(form.getAll("site").map(String));
+  const ids = sites.filter((s) => ticked.has(s.id) && canSee(me, s)).map((s) => s.id);
+  const host = cleanHostName(form.get("set_host")) || null;
+  if (ids.length) await env().DB.batch(ids.map((id) => env().DB.prepare("UPDATE sites SET host = ? WHERE id = ?").bind(host, id)));
+  const back = new URLSearchParams({ hostset: host ?? "", n: String(ids.length) });
+  for (const k of ["org", "host", "q"]) { const v = String(form.get(k) ?? ""); if (v) back.set(k, v); }
+  redirect(`/?${back}`);
+}
+
 const orgError = (msg: string) => redirect(`/organizations?error=${encodeURIComponent(msg)}`);
 const orgName = (form: FormData) => {
   const name = String(form.get("name") ?? "").trim().replace(/\s+/g, " ");
@@ -302,13 +321,18 @@ export async function bulkCommand(form: FormData) {
   const cmd = String(form.get("cmd"));
   if (cmd !== "status" && cmd !== "scan") throw new Error("Unknown command");
   const org = String(form.get("org") ?? "");
-  const picked = new Set(form.getAll("site").map(String));
+  // ticked sites, else the sites a search or host filter left on screen, else the whole organization
+  const ticked = form.getAll("site").map(String);
+  const filtered = !ticked.length && form.get("filtered") === "1";
+  const picked = new Set(ticked.length ? ticked : form.getAll("shown").map(String));
   const [sites, latest, me] = await Promise.all([getSites(env()), latestReports(env()), currentUser()]);
-  const targets = sites.filter((s) => canSee(me, s) && !notConnected(latest.get(`${s.id}:status`)) && (picked.size
+  const targets = sites.filter((s) => canSee(me, s) && !notConnected(latest.get(`${s.id}:status`)) && (picked.size || filtered
     ? picked.has(s.id)
     : !org || (org === "none" ? !s.org_id : s.org_id === org)));
   await enqueueSends(env(), targets.map((s) => ({ site: s.id, steps: [{ cmd, job: JOBS[cmd] }] })));
-  redirect(`/?bulk=${cmd}&n=${targets.length}${org ? `&org=${encodeURIComponent(org)}` : ""}`);
+  const back = new URLSearchParams({ bulk: cmd, n: String(targets.length) });
+  for (const k of ["org", "host", "q"]) { const v = String(form.get(k) ?? ""); if (v) back.set(k, v); }
+  redirect(`/?${back}`);
 }
 
 // Settings → Backup storage. "Test" checks the typed login without saving; "Save" saves only a login that works,

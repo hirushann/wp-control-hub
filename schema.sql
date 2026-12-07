@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS sites (
   secret TEXT NOT NULL,
   allowed_admins TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
-  org_id TEXT -- organizations.id; NULL = no organization
+  org_id TEXT, -- organizations.id; NULL = no organization
+  host TEXT -- hosting company set by hand (e.g. "Pressable"); NULL = detected from the server's hostname
 );
 -- every result the plugin sends back: status, scan, backup, update, restore
 CREATE TABLE IF NOT EXISTS reports (
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS orgs (
   created_at INTEGER NOT NULL
 );
 -- existing databases created before organizations: ALTER TABLE sites ADD COLUMN org_id TEXT; then run the user_orgs CREATE above.
+-- existing databases created before hosts could be set by hand: ALTER TABLE sites ADD COLUMN host TEXT;
 -- hub-wide settings, e.g. pairing_until (ms timestamp: unconnected sites may fetch their key until then)
 CREATE TABLE IF NOT EXISTS settings (
   k TEXT PRIMARY KEY,

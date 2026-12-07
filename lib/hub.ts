@@ -1,7 +1,7 @@
 // relative imports only: worker.ts (cron) bundles this file outside Next
 import { FtpError, FtpsSession } from "./ftps.ts";
 export type Env = CloudflareEnv & { SENDS?: Queue<SendMessage>; ADMIN_PASSWORD: string; GDRIVE_CLIENT_ID: string; GDRIVE_CLIENT_SECRET: string; GDRIVE_REFRESH_TOKEN: string; STORAGEBOX_URL: string; STORAGEBOX_USER: string; STORAGEBOX_PASSWORD: string; HUB_URL: string };
-export type Site = { id: string; url: string; secret: string; allowed_admins: string; created_at: number; org_id: string | null };
+export type Site = { id: string; url: string; secret: string; allowed_admins: string; created_at: number; org_id: string | null; host?: string | null };
 export type Org = { id: string; name: string; created_at: number; sites: number };
 export type Report = { id: number; site_id: string; type: string; ok: number; data: string; created_at: number };
 
@@ -1178,13 +1178,22 @@ export function plainText(s: string | undefined) {
   });
 }
 
-export function siteServer(info?: { host?: string; ip?: string; server?: string }) {
+// the hosts the hub recognises, offered when setting a host by hand (any other name can be typed)
+export const KNOWN_HOSTS = [...new Set([...PROVIDERS.map(([, name]) => name), "Pressable", "Combell", "Neostrada", "Savvii"])].sort((a, b) => a.localeCompare(b));
+
+export function cleanHostName(v: unknown) {
+  return String(v ?? "").trim().replace(/\s+/g, " ").slice(0, 40);
+}
+
+// manual: the host set by hand on the site, which wins over the one recognised from the hostname
+export function siteServer(info?: { host?: string; ip?: string; server?: string }, manual?: string | null) {
   const hostname = (info?.host ?? "").trim().toLowerCase(), ip = (info?.ip ?? "").trim();
-  if (!hostname && !ip) return null;
-  const provider = PROVIDERS.find(([re]) => re.test(hostname))?.[1] ?? null;
+  if (!hostname && !ip && !manual) return null;
+  const detected = PROVIDERS.find(([re]) => re.test(hostname))?.[1] ?? null;
+  const provider = manual || detected;
   // "nl-bnl-web1874.main-hosting.eu" -> "nl-bnl-web1874"; a bare IP-like hostname stays whole
   const machine = hostname ? (/^[\d.]+$/.test(hostname) ? hostname : hostname.split(".")[0]) : ip;
-  return { provider, machine, key: hostname || ip, hostname, ip, software: info?.server ?? "" };
+  return { provider, detected, manual: !!manual, machine, key: hostname || ip, hostname, ip, software: info?.server ?? "" };
 }
 
 // A backup first builds the whole zip on the site's own disk, next to a database export: it needs about the last

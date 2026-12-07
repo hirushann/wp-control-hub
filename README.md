@@ -70,4 +70,4 @@ key), and the hub runs it like a dashboard backup or restore, one at a time per 
 Super admins group sites under organizations (e.g. one per company) on the **Organizations** page. The dashboard filters by organization,
 new sites can be filed under one, and a site's report is signed "Prepared by <organization>". Deleting an organization keeps its sites.
 Managers can be limited to one or more organizations on the **Team** page: they then only see, act on, add and move sites between those (checked on the server for every page and action). Super admins always see everything; an organization that is some manager's only one can't be deleted.
-Existing databases need `ALTER TABLE sites ADD COLUMN org_id TEXT;` and the `user_orgs` table once (see `schema.sql`).
+Existing databases need `ALTER TABLE sites ADD COLUMN org_id TEXT;` and the `user_orgs` table once (see `schema.sql`), and `ALTER TABLE sites ADD COLUMN host TEXT;` for hosts set by hand.

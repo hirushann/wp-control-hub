@@ -1283,13 +1283,17 @@ test("server: provider and machine from the site's hostname, IP when there's non
   const { siteServer } = await import("./hub.ts");
   assert.equal(siteServer({}), null, "connector before 0.13.1");
   assert.deepEqual(siteServer({ host: "nl-bnl-web1874.main-hosting.eu", ip: "10.1.2.3", server: "LiteSpeed" }),
-    { provider: "Hostinger", machine: "nl-bnl-web1874", key: "nl-bnl-web1874.main-hosting.eu", hostname: "nl-bnl-web1874.main-hosting.eu", ip: "10.1.2.3", software: "LiteSpeed" });
+    { provider: "Hostinger", detected: "Hostinger", manual: false, machine: "nl-bnl-web1874", key: "nl-bnl-web1874.main-hosting.eu", hostname: "nl-bnl-web1874.main-hosting.eu", ip: "10.1.2.3", software: "LiteSpeed" });
   assert.equal(siteServer({ host: "static.88-99-1-2.clients.your-server.de" })!.provider, "Hetzner");
   assert.deepEqual([siteServer({ host: "s1385.fra1.mysecurecloudhost.com" })!.provider, siteServer({ host: "s1385.fra1.mysecurecloudhost.com" })!.machine], ["Verpex", "s1385"]);
   assert.equal(siteServer({ host: "de-fra-h5g-node24.hstgr.io" })!.provider, "Hostinger");
   assert.equal(siteServer({ host: "pool300-102-25.ams.atomicsites.net" })!.provider, "WordPress.com");
   assert.deepEqual([siteServer({ host: "web42" })!.provider, siteServer({ host: "web42" })!.machine], [null, "web42"]);
   assert.deepEqual([siteServer({ ip: "1.2.3.4" })!.machine, siteServer({ ip: "1.2.3.4" })!.key], ["1.2.3.4", "1.2.3.4"]);
+  // a host set by hand wins, and works before the site has reported a hostname
+  const p = siteServer({ host: "pool300-102-25.ams.atomicsites.net" }, "Pressable")!;
+  assert.deepEqual([p.provider, p.detected, p.manual, p.machine], ["Pressable", "WordPress.com", true, "pool300-102-25"]);
+  assert.deepEqual([siteServer({}, "Pressable")!.provider, siteServer({}, "Pressable")!.key], ["Pressable", ""]);
 });
 
 test("site titles from WordPress shown without HTML escapes", async () => {
@@ -1297,4 +1301,14 @@ test("site titles from WordPress shown without HTML escapes", async () => {
   assert.equal(plainText("Belle&#039;s Place"), "Belle's Place");
   assert.equal(plainText("Tom &amp; Jerry &#x2013; &hellip; &bogus;"), "Tom & Jerry – … &bogus;");
   assert.equal(plainText(undefined), undefined);
+});
+
+test("site search: every word in some field, any case or accents", async () => {
+  const { siteMatches } = await import("./search.ts");
+  const f = ["Daisies", "https://daisies.nl", "Dayz Solutions", "Hostinger", "fr-int-web1465.main-hosting.eu"];
+  assert.ok(siteMatches("", f));
+  assert.ok(siteMatches("  DAISIES  hostinger ", f));
+  assert.ok(siteMatches("web1465", f));
+  assert.ok(!siteMatches("daisies verpex", f));
+  assert.ok(siteMatches("cafe", ["Café Noir", undefined, null]));
 });

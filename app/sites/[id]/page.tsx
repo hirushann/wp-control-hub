@@ -4,10 +4,10 @@ import Link from "next/link";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { currentUser, deleteSite, manageUser, restoreBackup, runCommand, saveAllowedAdmins, setSiteOrg, toggleSetting } from "@/app/actions";
+import { currentUser, deleteSite, manageUser, restoreBackup, runCommand, saveAllowedAdmins, setSiteHost, setSiteOrg, toggleSetting } from "@/app/actions";
 import { AutoRefresh, BackupDialog, SubmitButton, Switch } from "@/app/buttons";
 import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Shell, Skeleton } from "@/app/ui";
-import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures } from "@/lib/hub";
+import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures, KNOWN_HOSTS, siteServer } from "@/lib/hub";
 
 export default function SitePage({ params, searchParams }: PageProps<"/sites/[id]">) {
   return (
@@ -269,6 +269,29 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
               </form>
             </Card>
           )}
+
+          <Card title="Host">
+            {(() => {
+              const sv = siteServer(info, site.host);
+              return (
+                <form action={setSiteHost} className="space-y-2">
+                  <input type="hidden" name="id" value={site.id} />
+                  <div className="flex gap-2">
+                    <label htmlFor="site_host" className="sr-only">Hosting company</label>
+                    <input key={site.host ?? ""} id="site_host" name="host" list="site_host_options" defaultValue={site.host ?? ""} maxLength={40}
+                      placeholder={sv?.detected ?? "e.g. Pressable"} className={inputClass} />
+                    <datalist id="site_host_options">{KNOWN_HOSTS.map((h) => <option key={h} value={h} />)}</datalist>
+                    <SubmitButton>Save</SubmitButton>
+                  </div>
+                  <p className="text-xs text-zinc-500">
+                    {sv?.hostname ? <>Server {sv.hostname}{sv.ip && ` (${sv.ip})`}. </> : "The server is shown after an update check with connector 0.13.1+. "}
+                    {site.host ? (sv?.detected ? `Set by hand; recognised as ${sv.detected}. ` : "Set by hand. ") : sv?.detected ? `Recognised as ${sv.detected}. ` : ""}
+                    Leave empty to recognise the host from the server automatically.
+                  </p>
+                </form>
+              );
+            })()}
+          </Card>
 
           <Card title="Site controls">
             {info?.maintenance === undefined ? <p className={muted}>{statusData ? "Update the connector and run “Check for updates” to control these." : "Unknown until the first check."}</p> : (

@@ -12,8 +12,9 @@ const variants = {
 };
 
 // Shows a spinner on the clicked button only (forms with several name="cmd" buttons)
-export function SubmitButton({ children, name, value, confirm: message, variant = "secondary" }: {
+export function SubmitButton({ children, name, value, confirm: message, variant = "secondary", formAction }: {
   children: React.ReactNode; name?: string; value?: string; confirm?: string; variant?: keyof typeof variants;
+  formAction?: (form: FormData) => Promise<void>;
 }) {
   const { pending, data } = useFormStatus();
   const busy = pending && (!name || data?.get(name) === value);
@@ -21,6 +22,7 @@ export function SubmitButton({ children, name, value, confirm: message, variant 
     <button
       name={name}
       value={value}
+      formAction={formAction}
       disabled={pending}
       aria-busy={busy}
       onClick={(e) => message && !confirm(message) && e.preventDefault()}
@@ -114,7 +116,11 @@ export function AutoRefresh({ seconds = 10 }: { seconds?: number }) {
 }
 
 // Dashboard bar: act on the ticked sites (checkboxes in the rows point at form="bulk"), or on all shown when none are ticked
-export function BulkBar({ action, org, total }: { action: (form: FormData) => Promise<void>; org: string; total: number }) {
+// shown: the sites a host filter or search leaves, so "all" means the sites on screen, not the whole organization
+export function BulkBar({ action, org, total, shown, filters, setHost, hostOptions = [] }: {
+  action: (form: FormData) => Promise<void>; org: string; total: number; shown?: string[]; filters?: { host: string; q: string };
+  setHost?: (form: FormData) => Promise<void>; hostOptions?: string[];
+}) {
   const [picked, setPicked] = useState(0);
   useEffect(() => {
     const boxes = () => [...document.querySelectorAll<HTMLInputElement>('input[form="bulk"][name="site"]')];
@@ -130,12 +136,72 @@ export function BulkBar({ action, org, total }: { action: (form: FormData) => Pr
   return (
     <form id="bulk" action={action} className="flex flex-wrap items-center gap-2">
       <input type="hidden" name="org" value={org} />
+      {shown && <input type="hidden" name="filtered" value="1" />}
+      {filters?.host && <input type="hidden" name="host" value={filters.host} />}
+      {filters?.q && <input type="hidden" name="q" value={filters.q} />}
+      {shown?.map((id) => <input key={id} type="hidden" name="shown" value={id} />)}
       <label className="mr-1 inline-flex items-center gap-2 text-xs text-zinc-500">
         <input type="checkbox" checked={picked > 0} onChange={(e) => toggleAll(e.target.checked)} className="size-4 accent-indigo-600" aria-label="Select all sites" />
-        {picked ? `${picked} selected` : `All ${total} connected`}
+        {picked ? `${picked} selected` : `All ${total} ${shown ? "shown" : "connected"}`}
       </label>
+      {/* only for ticked sites: a host is never set on a whole organization by accident */}
+      {setHost && picked > 0 && (
+        <span className="inline-flex items-center gap-1.5">
+          <label htmlFor="bulk_host" className="sr-only">Host for the selected sites</label>
+          <input id="bulk_host" name="set_host" list="host_options" placeholder="Host, e.g. Pressable" maxLength={40}
+            className="h-9 w-44 rounded-lg border border-zinc-300 bg-white px-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-900" />
+          <datalist id="host_options">{hostOptions.map((h) => <option key={h} value={h} />)}</datalist>
+          <SubmitButton name="cmd" value="sethost" formAction={setHost}>Set host</SubmitButton>
+        </span>
+      )}
       <SubmitButton name="cmd" value="status">Check for updates</SubmitButton>
       <SubmitButton name="cmd" value="scan">Scan for malware</SubmitButton>
     </form>
+  );
+}
+
+// Dashboard: search and host filter, kept in the address (?q=, ?host=) so the list is filtered on the server and a
+// filtered view can be shared or reloaded. Typing filters after a short pause.
+export function SiteFilters({ hosts, host, q, shown, total }: { hosts: { host: string; sites: number }[]; host: string; q: string; shown: number; total: number }) {
+  const router = useRouter();
+  const path = usePathname();
+  const [text, setText] = useState(q);
+  const url = (next: { q?: string; host?: string }) => {
+    const p = new URLSearchParams(window.location.search);
+    for (const k of ["bulk", "n", "added", "skipped", "removed"]) p.delete(k); // one-off notices
+    for (const [k, v] of Object.entries(next)) { if (v) p.set(k, v); else p.delete(k); }
+    const s = p.toString();
+    return s ? `${path}?${s}` : path;
+  };
+  useEffect(() => {
+    if (text.trim() === q) return;
+    const t = setTimeout(() => router.replace(url({ q: text.trim() }), { scroll: false }), 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- url() reads the current address when it runs
+  }, [text, q, router]);
+  const chip = (on: boolean) => `inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${on
+    ? "border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-900"
+    : "border-zinc-200 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-100"}`;
+  return (
+    <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+      <div className="relative lg:w-72">
+        <label htmlFor="site-search" className="sr-only">Search sites</label>
+        <svg aria-hidden viewBox="0 0 24 24" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-zinc-400" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+        <input id="site-search" type="search" value={text} onChange={(e) => setText(e.target.value)} placeholder="Search name, address, server…"
+          onKeyDown={(e) => { if (e.key === "Escape") setText(""); }}
+          className="h-9 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-9 text-sm outline-none placeholder:text-zinc-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-900" />
+      </div>
+      {hosts.length > 1 && (
+        <nav aria-label="Filter by host" className="-mx-1 flex gap-1.5 overflow-x-auto px-1">
+          <Link href={url({ host: "" })} scroll={false} replace aria-current={!host ? "true" : undefined} className={chip(!host)}>All hosts</Link>
+          {hosts.map((h) => (
+            <Link key={h.host} href={url({ host: h.host })} scroll={false} replace aria-current={host === h.host ? "true" : undefined} className={chip(host === h.host)}>
+              {h.host} <span className="tabular-nums opacity-60">{h.sites}</span>
+            </Link>
+          ))}
+        </nav>
+      )}
+      {shown < total && <p role="status" className="text-xs text-zinc-500 lg:ml-auto">{shown} of {total} sites</p>}
+    </div>
   );
 }

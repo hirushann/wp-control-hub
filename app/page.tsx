@@ -2,10 +2,11 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { addSite, bulkCommand, currentUser, setPairing, updateAllConnectors } from "./actions";
-import { AutoRefresh, BulkBar, SubmitButton } from "./buttons";
+import { addSite, bulkCommand, bulkSetHost, currentUser, setPairing, updateAllConnectors } from "./actions";
+import { AutoRefresh, BulkBar, SiteFilters, SubmitButton } from "./buttons";
 import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Running, Shell, Skeleton, type Tone } from "./ui";
-import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText } from "@/lib/hub";
+import { siteMatches } from "@/lib/search";
+import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText, KNOWN_HOSTS } from "@/lib/hub";
 
 export default function Home({ searchParams }: PageProps<"/">) {
   return (
@@ -80,6 +81,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
   );
   const notice = typeof sp.added === "string" ? `Added ${sp.added} site${sp.added === "1" ? "" : "s"}${Number(sp.skipped) ? `, skipped ${sp.skipped} (already in the hub or not a valid address)` : ""}.`
     : sp.removed ? "Site removed from the hub."
+    : typeof sp.hostset === "string" ? (sp.hostset ? `Host set to ${sp.hostset} on ${Number(sp.n) || 0} site${sp.n === "1" ? "" : "s"}.` : `Host set back to automatic on ${Number(sp.n) || 0} site${sp.n === "1" ? "" : "s"}.`)
     : typeof sp.bulk === "string" && BULK[sp.bulk] ? `${BULK[sp.bulk]} sent to ${Number(sp.n) || 0} site${sp.n === "1" ? "" : "s"}. Each one shows “Running…” until it reports back.` : null;
 
   const toolbar = (
@@ -153,16 +155,24 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
     const fails = updateFailures(lastUpdate ? [lastUpdate] : []);
     const failedUpdates = (st?.updates ?? []).filter((u: { id?: string }) => u.id && fails.has(u.id)).length;
     const attention = siteAttention({ info: st?.info, findings, pending, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now, lowDisk: disk.low });
-    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info), shared: 0, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
+    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info, s.host), shared: 0, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
   });
   // sites per machine, across all sites (they share its limits whatever the filter)
   const onServer = new Map<string, number>();
-  for (const x of allRows) if (x.server) onServer.set(x.server.key, (onServer.get(x.server.key) ?? 0) + 1);
+  for (const x of allRows) if (x.server?.key) onServer.set(x.server.key, (onServer.get(x.server.key) ?? 0) + 1);
   // connector updates apply to every site, whatever the filter
   const outdated = allRows.filter((x) => !!x.connector && x.connector !== PLUGIN_VERSION).length;
   const manual = allRows.filter((x) => !!x.status?.ok && !x.connector).length;
-  for (const x of allRows) x.shared = x.server ? onServer.get(x.server.key)! : 0;
-  const rows = allRows.filter((x) => !orgFilter || (orgFilter === "none" ? !x.s.org_id : x.s.org_id === orgFilter));
+  for (const x of allRows) x.shared = x.server?.key ? onServer.get(x.server.key)! : 0;
+  const orgRows = allRows.filter((x) => !orgFilter || (orgFilter === "none" ? !x.s.org_id : x.s.org_id === orgFilter));
+  // ?host=Hostinger (the hosts in this organization's sites, "Unknown" for the rest) and ?q= search
+  const hostOf = (x: (typeof allRows)[number]) => x.server?.provider ?? "Unknown";
+  const hosts = [...Map.groupBy(orgRows, hostOf)].map(([h, xs]) => ({ host: h, sites: xs.length }))
+    .sort((a, b) => Number(a.host === "Unknown") - Number(b.host === "Unknown") || b.sites - a.sites);
+  const hostFilter = typeof sp.host === "string" && hosts.some((h) => h.host === sp.host) ? sp.host : "";
+  const q = typeof sp.q === "string" ? sp.q.trim() : "";
+  const rows = orgRows.filter((x) => (!hostFilter || hostOf(x) === hostFilter) && siteMatches(q, [x.name, x.s.url, x.org, x.server?.provider, x.server?.hostname, x.server?.ip]));
+  const filtered = rows.length < orgRows.length;
   const count = (f: (x: (typeof rows)[number]) => boolean) => rows.filter(f).length;
   const showOrg = !orgFilter && orgs.length > 0;
   const healthy = count((x) => x.attention.tone === "ok");
@@ -218,9 +228,14 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
       </div>
 
       <section className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="border-b border-zinc-100 px-5 py-3 dark:border-zinc-800">
+          <SiteFilters hosts={hosts} host={hostFilter} q={q} shown={rows.length} total={orgRows.length} />
+        </div>
         <div className="flex flex-col gap-3 border-b border-zinc-100 px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between dark:border-zinc-800">
           <h2 className="text-[15px] font-semibold tracking-tight">{restricted && !tabs ? orgs[0]?.name : !orgFilter ? "All sites" : orgFilter === "none" ? "Sites without an organization" : orgNames.get(orgFilter)}</h2>
-          <BulkBar action={bulkCommand} org={orgFilter} total={rows.filter((x) => !x.unconnected).length} />
+          <BulkBar action={bulkCommand} org={orgFilter} total={rows.filter((x) => !x.unconnected).length}
+            shown={filtered ? rows.filter((x) => !x.unconnected).map((x) => x.s.id) : undefined} filters={{ host: hostFilter, q }}
+            setHost={bulkSetHost} hostOptions={[...new Set([...KNOWN_HOSTS, ...allRows.flatMap((x) => x.server?.provider ?? [])])].sort((a, b) => a.localeCompare(b))} />
         </div>
 
         {/* table on wide screens */}
@@ -234,6 +249,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+            {!rows.length && <tr><td colSpan={99} className="px-5 py-10 text-center text-zinc-500">No sites match{q ? ` “${q}”` : ""}{hostFilter ? ` on ${hostFilter}` : ""}.</td></tr>}
             {rows.map((x) => (
               <tr key={x.s.id} className="group relative hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
                 <td className="py-3.5 pl-5"><SiteCheck x={x} /></td>
@@ -258,6 +274,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
 
         {/* cards on phones */}
         <ul className="divide-y divide-zinc-100 md:hidden dark:divide-zinc-800">
+          {!rows.length && <li className="px-5 py-10 text-center text-sm text-zinc-500">No sites match{q ? ` “${q}”` : ""}{hostFilter ? ` on ${hostFilter}` : ""}.</li>}
           {rows.map((x) => (
             <li key={x.s.id} className="relative space-y-3 px-5 py-4">
               <div className="flex items-center gap-3"><SiteCheck x={x} /><SiteName x={x} /></div>
@@ -285,7 +302,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
 type Server = NonNullable<ReturnType<typeof siteServer>>;
 
 function serverTitle(sv: Server, shared: number) {
-  return [sv.hostname, sv.ip && `IP ${sv.ip}`, sv.software, shared > 1 && `${shared} sites on this server`].filter(Boolean).join("\n");
+  return [sv.manual && `${sv.provider} (set by hand${sv.detected ? `; recognised as ${sv.detected}` : ""})`, sv.hostname, sv.ip && `IP ${sv.ip}`, sv.software, shared > 1 && `${shared} sites on this server`].filter(Boolean).join("\n");
 }
 
 // under the site's address: the host (Hostinger, Verpex…) or, if unknown, the machine; hostname, IP and neighbours on hover
@@ -293,7 +310,7 @@ function ServerLabel({ server, shared }: { server: Server; shared: number }) {
   return (
     <p title={serverTitle(server, shared)} className="mt-1 flex max-w-64 items-center gap-1.5 truncate text-xs text-zinc-500">
       <Icon name="server" className="size-3 shrink-0" />
-      <span className="truncate"><span className="font-medium text-zinc-700 dark:text-zinc-300">{server.provider ?? server.machine}</span>{server.provider && <> · {server.machine}</>}</span>
+      <span className="truncate"><span className="font-medium text-zinc-700 dark:text-zinc-300">{server.provider ?? server.machine}</span>{server.provider && server.machine && <> · {server.machine}</>}</span>
     </p>
   );
 }
