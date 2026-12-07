@@ -1120,7 +1120,7 @@ test("connector steps: back up, restore, undo a restore that broke the site, rol
 });
 
 test("stepped jobs on the hub: next steps sent quietly, restores told the volume count, one volume downloaded at a time", async () => {
-  const { continueJob, restore, backupDownload } = await import("./hub.ts");
+  const { continueJob, restore, backupDownload, runSend } = await import("./hub.ts");
   const site: Site = { id: "s1", url: "https://a.com", secret: "sec", allowed_admins: "", created_at: 0, org_id: null };
   const volumes = [{ first: 1, last: 2, size: 6 }, { first: 3, last: 4, size: 6 }, { first: 5, last: 5, size: 2 }];
   const reports: Report[] = [
@@ -1161,6 +1161,34 @@ test("stepped jobs on the hub: next steps sent quietly, restores told the volume
     const failed = reports.at(-1)!;
     assert.deepEqual([failed.type, failed.ok], ["update", 0], "a step that can't start ends the job");
     assert.match(JSON.parse(failed.data).error, /^Couldn't start the next step: /);
+
+    // with the queue: a rate limit or overloaded host is tried again later, 4 times, then ends the job
+    const delayed: { body: { site: string; steps: { tries?: number }[] }; delaySeconds?: number }[] = [];
+    const qenv = { ...env, SENDS: {
+      send: async (body: never, o?: { delaySeconds?: number }) => void delayed.push({ body, delaySeconds: o?.delaySeconds }),
+      sendBatch: async (b: { body: never }[]) => { for (const x of b) await runSend(qenv, x.body); },
+    } } as unknown as Env;
+    siteStatus = 429;
+    const before = reports.length;
+    await continueJob(qenv, site, { job: "j1", step: 5, kind: "backup" });
+    for (let i = 0; i < 10 && delayed.length > i; i++) await runSend(qenv, delayed[i].body as never);
+    assert.deepEqual(delayed.map((d) => [d.delaySeconds, d.body.steps[0].tries]), [[30, 1], [60, 2], [120, 3], [240, 4]]);
+    assert.equal(reports.length, before + 1, "one failure, after the last try");
+    assert.match(JSON.parse(reports.at(-1)!.data).error, /rate-limiting/);
+    // a retry that gets through starts the step; nothing is recorded
+    delayed.length = 0;
+    await continueJob(qenv, site, { job: "j1", step: 6, kind: "backup" });
+    siteStatus = 202;
+    sent.length = 0;
+    await runSend(qenv, delayed[0].body as never);
+    assert.deepEqual(sent, [{ cmd: "continue", args: { job: "j1", step: 6 } }]);
+    assert.equal(reports.length, before + 1);
+    // a real error (500) isn't retried
+    siteStatus = 500;
+    delayed.length = 0;
+    await continueJob(qenv, site, { job: "j1", step: 7, kind: "backup" });
+    assert.equal(delayed.length, 0);
+    assert.equal(reports.length, before + 2);
     siteStatus = 202;
 
     sent.length = 0;

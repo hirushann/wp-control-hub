@@ -109,7 +109,13 @@ export async function insertReport(env: Env, siteId: string, type: string, ok: b
 
 // Fire a job at the plugin. The plugin answers 202 and reports back to /api/report when done.
 // fail: record a failure to send as this report type, with this in front (default: the command's own type)
-export async function sendCommand(env: Env, site: Site, cmd: string, args: Record<string, unknown> = {}, timeout = 20_000, fail?: { type: string; prefix: string }) {
+// answers that usually pass in a minute or two: rate limits, an overloaded host, Cloudflare unable to reach it
+export const TRANSIENT_STATUS = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+// fail.later: called instead of recording the failure when it's likely to pass (TRANSIENT_STATUS, timeout, network
+// error); returns true when the send will be tried again
+export async function sendCommand(env: Env, site: Site, cmd: string, args: Record<string, unknown> = {}, timeout = 20_000,
+  fail?: { type: string; prefix: string; later?: () => Promise<boolean> }) {
   const body = JSON.stringify({ cmd, args });
   const ts = String(Math.floor(Date.now() / 1000));
   try {
@@ -123,6 +129,7 @@ export async function sendCommand(env: Env, site: Site, cmd: string, args: Recor
     });
     const text = await res.text();
     if (!res.ok) {
+      if (TRANSIENT_STATUS.has(res.status) && (await fail?.later?.())) return false;
       await failed(describeFailure(res.status, text));
       return false;
     }
@@ -133,6 +140,7 @@ export async function sendCommand(env: Env, site: Site, cmd: string, args: Recor
     }
     return true;
   } catch (e) {
+    if (await fail?.later?.()) return false;
     await failed(`Site unreachable: ${e instanceof Error ? e.message : e}`);
     return false;
   }
@@ -143,9 +151,12 @@ export async function sendCommand(env: Env, site: Site, cmd: string, args: Recor
 
 /* Backups, updates and restores run on the site in steps of under a minute (some hosts stop any request after two).
    At the end of each step the site reports "continue" and the hub sends the command that starts the next one, through
-   the send queue so the site's report gets its answer at once. A step that can't be started ends the job here; the
-   site's hourly watchdog also retries it. */
+   the send queue so the site's report gets its answer at once. When the site's host turns the request away for a
+   moment (rate limit, overloaded, timeout) it's queued again after STEP_RETRY_SECONDS; a step that still can't be
+   started ends the job here (the site's hourly watchdog also retries it). The retries add up to under the 10 minutes
+   after which the watchdog takes over. */
 export const STEP_KINDS = ["backup", "update", "restore"];
+export const STEP_RETRY_SECONDS = [30, 60, 120, 240];
 
 export async function continueJob(env: Env, site: Site, d: { job?: unknown; step?: unknown; kind?: unknown }) {
   if (typeof d.job !== "string" || !Number.isInteger(d.step)) return;
@@ -751,7 +762,7 @@ export async function runScheduled(env: Env, at = Date.now()) {
    "timed out" without ever being sent. So bulk sends and the schedule put one message per site on a Cloudflare Queue
    (wrangler.jsonc "queues"); worker.ts takes them 5 at a time, each batch in its own invocation with its own time limit. */
 // quiet: no "started" marker (the next step of a job that is already showing as running)
-export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number; quiet?: boolean } | { backup: true; update: boolean };
+export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number; quiet?: boolean; tries?: number } | { backup: true; update: boolean };
 export type SendMessage = { site: string; steps: Step[] };
 export const SEND_BATCH = 5; // under the 6-connection limit; also wrangler.jsonc max_batch_size
 
@@ -773,7 +784,13 @@ export async function runSend(env: Env, m: SendMessage) {
   if (!site) return; // removed since it was queued
   for (const step of m.steps) {
     if ("backup" in step) await backup(env, site, step.update);
-    else if (step.quiet) await sendCommand(env, site, step.cmd, step.args, step.timeout, { type: step.kind ?? step.cmd, prefix: "Couldn't start the next step: " });
+    else if (step.quiet) {
+      const tries = step.tries ?? 0, delaySeconds = STEP_RETRY_SECONDS[tries];
+      const later = env.SENDS && delaySeconds
+        ? async () => (await env.SENDS!.send({ site: m.site, steps: [{ ...step, tries: tries + 1 }] }, { delaySeconds }), true)
+        : undefined;
+      await sendCommand(env, site, step.cmd, step.args, step.timeout, { type: step.kind ?? step.cmd, prefix: "Couldn't start the next step: ", later });
+    }
     else await queue(env, site, step.cmd, step.args, step.job, step.kind, step.timeout);
   }
 }

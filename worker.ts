@@ -25,6 +25,7 @@ export default {
   },
   // the send queue (wrangler.jsonc "queues"): up to SEND_BATCH sites per batch, all at once. Failures are already
   // recorded per site as reports, so nothing is retried: a second backup or update could start on top of the first.
+  // (A next step turned away for a moment is sent again as a new, delayed message: see STEP_RETRY_SECONDS.)
   async queue(batch: MessageBatch<SendMessage>, env: Env) {
     await inPool(batch.messages, SEND_BATCH, (m) => runSend(env, m.body));
     batch.ackAll();
