@@ -5,7 +5,7 @@ import { Suspense } from "react";
 import { addSite, bulkCommand, currentUser, setPairing, updateAllConnectors } from "./actions";
 import { AutoRefresh, BulkBar, SubmitButton } from "./buttons";
 import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Running, Shell, Skeleton, type Tone } from "./ui";
-import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention } from "@/lib/hub";
+import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText } from "@/lib/hub";
 
 export default function Home({ searchParams }: PageProps<"/">) {
   return (
@@ -153,11 +153,15 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
     const fails = updateFailures(lastUpdate ? [lastUpdate] : []);
     const failedUpdates = (st?.updates ?? []).filter((u: { id?: string }) => u.id && fails.has(u.id)).length;
     const attention = siteAttention({ info: st?.info, findings, pending, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now, lowDisk: disk.low });
-    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, connector: connectorVersion(status), name: st?.info?.name as string | undefined, org: s.org_id ? orgNames.get(s.org_id) : undefined };
+    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info), shared: 0, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
   });
+  // sites per machine, across all sites (they share its limits whatever the filter)
+  const onServer = new Map<string, number>();
+  for (const x of allRows) if (x.server) onServer.set(x.server.key, (onServer.get(x.server.key) ?? 0) + 1);
   // connector updates apply to every site, whatever the filter
   const outdated = allRows.filter((x) => !!x.connector && x.connector !== PLUGIN_VERSION).length;
   const manual = allRows.filter((x) => !!x.status?.ok && !x.connector).length;
+  for (const x of allRows) x.shared = x.server ? onServer.get(x.server.key)! : 0;
   const rows = allRows.filter((x) => !orgFilter || (orgFilter === "none" ? !x.s.org_id : x.s.org_id === orgFilter));
   const count = (f: (x: (typeof rows)[number]) => boolean) => rows.filter(f).length;
   const showOrg = !orgFilter && orgs.length > 0;
@@ -278,7 +282,23 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
   );
 }
 
-function SiteName({ x }: { x: { s: { id: string; url: string }; name?: string } }) {
+type Server = NonNullable<ReturnType<typeof siteServer>>;
+
+function serverTitle(sv: Server, shared: number) {
+  return [sv.hostname, sv.ip && `IP ${sv.ip}`, sv.software, shared > 1 && `${shared} sites on this server`].filter(Boolean).join("\n");
+}
+
+// under the site's address: the host (Hostinger, Verpex…) or, if unknown, the machine; hostname, IP and neighbours on hover
+function ServerLabel({ server, shared }: { server: Server; shared: number }) {
+  return (
+    <p title={serverTitle(server, shared)} className="mt-1 flex max-w-64 items-center gap-1.5 truncate text-xs text-zinc-500">
+      <Icon name="server" className="size-3 shrink-0" />
+      <span className="truncate"><span className="font-medium text-zinc-700 dark:text-zinc-300">{server.provider ?? server.machine}</span>{server.provider && <> · {server.machine}</>}</span>
+    </p>
+  );
+}
+
+function SiteName({ x }: { x: { s: { id: string; url: string }; name?: string; server?: Server | null; shared?: number } }) {
   const label = x.name ?? host(x.s.url);
   return (
     <div className="flex min-w-0 items-center gap-3">
@@ -287,6 +307,7 @@ function SiteName({ x }: { x: { s: { id: string; url: string }; name?: string } 
         {/* stretched link: the whole row/card is clickable */}
         <Link href={`/sites/${x.s.id}`} className="block truncate font-medium after:absolute after:inset-0 hover:underline">{label}</Link>
         {x.name && <p className="max-w-64 truncate text-xs text-zinc-500">{host(x.s.url)}</p>}
+        {x.server && <ServerLabel server={x.server} shared={x.shared ?? 0} />}
       </div>
     </div>
   );

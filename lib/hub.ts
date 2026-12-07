@@ -7,7 +7,7 @@ export type Report = { id: number; site_id: string; type: string; ok: number; da
 
 export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings"];
 // connector plugin version this hub serves at /wp-control-hub.zip; must match the plugin header (checked in hub.test.ts)
-export const PLUGIN_VERSION = "0.13.0";
+export const PLUGIN_VERSION = "0.13.1";
 export type BackupScope = "both" | "db" | "files";
 const enc = new TextEncoder();
 
@@ -1154,6 +1154,38 @@ export async function lastBackups(env: Env) {
 }
 
 export type DiskInfo = { disk_free?: number | null; disk_total?: number | null; db_size?: number; files_size?: { bytes: number; complete: boolean } };
+
+/* ---------- Server: which host and machine a site runs on (connector 0.13.1+) ----------
+   From the machine's hostname: the provider by its domain, the machine by the hostname's first part. Sites on the same
+   machine share its limits (rate limits, CPU), so the dashboard counts them. */
+const PROVIDERS: [RegExp, string][] = [
+  [/main-hosting\.eu$|hstgr\.io$|hostinger/i, "Hostinger"], [/mysecurecloudhost\.com$|verpex/i, "Verpex"],
+  [/atomicsites\.net$|wordpress\.com$/i, "WordPress.com"], [/your-server\.de$|hetzner/i, "Hetzner"], [/siteground|sgvps\.net$|sgsrv/i, "SiteGround"],
+  [/cloudways/i, "Cloudways"], [/kinsta/i, "Kinsta"], [/wpengine/i, "WP Engine"], [/transip/i, "TransIP"], [/antagonist/i, "Antagonist"],
+  [/vimexx/i, "Vimexx"], [/mijndomein/i, "Mijndomein"], [/hostnet/i, "Hostnet"], [/strato/i, "Strato"], [/ionos|1and1|1und1/i, "IONOS"],
+  [/ovh/i, "OVH"], [/digitalocean/i, "DigitalOcean"], [/amazonaws|compute\.internal$/i, "AWS"], [/googleusercontent/i, "Google Cloud"],
+  [/linode|akamai/i, "Akamai"], [/vultr/i, "Vultr"], [/gridserver|mediatemple/i, "Media Temple"], [/bluehost/i, "Bluehost"], [/hostgator/i, "HostGator"],
+];
+
+// WordPress returns the site title HTML-escaped ("Belle&#039;s Place"); React escapes again, so show it decoded
+export function plainText(s: string | undefined) {
+  if (!s) return s;
+  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", ndash: "–", mdash: "—", hellip: "…", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“" };
+  return s.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
+    if (e[0] !== "#") return named[e.toLowerCase()] ?? m;
+    const n = e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+  });
+}
+
+export function siteServer(info?: { host?: string; ip?: string; server?: string }) {
+  const hostname = (info?.host ?? "").trim().toLowerCase(), ip = (info?.ip ?? "").trim();
+  if (!hostname && !ip) return null;
+  const provider = PROVIDERS.find(([re]) => re.test(hostname))?.[1] ?? null;
+  // "nl-bnl-web1874.main-hosting.eu" -> "nl-bnl-web1874"; a bare IP-like hostname stays whole
+  const machine = hostname ? (/^[\d.]+$/.test(hostname) ? hostname : hostname.split(".")[0]) : ip;
+  return { provider, machine, key: hostname || ip, hostname, ip, software: info?.server ?? "" };
+}
 
 // A backup first builds the whole zip on the site's own disk, next to a database export: it needs about the last
 // backup's size plus the database free (estimated from the site's size before its first backup), with 10% to spare.

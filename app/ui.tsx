@@ -19,6 +19,7 @@ export const fmtDay = (t: number) => new Date(t).toLocaleDateString("en-GB", { d
 
 // 24px stroke icons, decorative (always next to a text label)
 const ICONS = {
+  server: "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01",
   shield: "M12 3 4 6v6c0 4.5 3.4 8.2 8 9 4.6-.8 8-4.5 8-9V6l-8-3Z",
   globe: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3 12h18M12 3c2.5 2.7 3.5 5.7 3.5 9s-1 6.3-3.5 9c-2.5-2.7-3.5-5.7-3.5-9s1-6.3 3.5-9Z",
   refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7",

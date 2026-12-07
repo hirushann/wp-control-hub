@@ -1278,3 +1278,23 @@ test("delete backups by month or date range: UTC days, both ends included, a sit
   const early = await backupsBetween(env, Date.UTC(2026, 10, 1), Date.UTC(2026, 10, 6), day(30));
   assert.deepEqual(early.backups.map((b) => b.id), [3, 2, 1], "1–5 November");
 });
+
+test("server: provider and machine from the site's hostname, IP when there's none", async () => {
+  const { siteServer } = await import("./hub.ts");
+  assert.equal(siteServer({}), null, "connector before 0.13.1");
+  assert.deepEqual(siteServer({ host: "nl-bnl-web1874.main-hosting.eu", ip: "10.1.2.3", server: "LiteSpeed" }),
+    { provider: "Hostinger", machine: "nl-bnl-web1874", key: "nl-bnl-web1874.main-hosting.eu", hostname: "nl-bnl-web1874.main-hosting.eu", ip: "10.1.2.3", software: "LiteSpeed" });
+  assert.equal(siteServer({ host: "static.88-99-1-2.clients.your-server.de" })!.provider, "Hetzner");
+  assert.deepEqual([siteServer({ host: "s1385.fra1.mysecurecloudhost.com" })!.provider, siteServer({ host: "s1385.fra1.mysecurecloudhost.com" })!.machine], ["Verpex", "s1385"]);
+  assert.equal(siteServer({ host: "de-fra-h5g-node24.hstgr.io" })!.provider, "Hostinger");
+  assert.equal(siteServer({ host: "pool300-102-25.ams.atomicsites.net" })!.provider, "WordPress.com");
+  assert.deepEqual([siteServer({ host: "web42" })!.provider, siteServer({ host: "web42" })!.machine], [null, "web42"]);
+  assert.deepEqual([siteServer({ ip: "1.2.3.4" })!.machine, siteServer({ ip: "1.2.3.4" })!.key], ["1.2.3.4", "1.2.3.4"]);
+});
+
+test("site titles from WordPress shown without HTML escapes", async () => {
+  const { plainText } = await import("./hub.ts");
+  assert.equal(plainText("Belle&#039;s Place"), "Belle's Place");
+  assert.equal(plainText("Tom &amp; Jerry &#x2013; &hellip; &bogus;"), "Tom & Jerry – … &bogus;");
+  assert.equal(plainText(undefined), undefined);
+});

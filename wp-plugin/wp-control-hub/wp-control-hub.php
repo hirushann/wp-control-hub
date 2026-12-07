@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.0
+ * Version: 0.13.1
  * Requires PHP: 7.4
  */
 
@@ -693,6 +693,9 @@ function wpch_status() {
 		'maintenance'    => (bool) get_option('wpch_maintenance'),
 		'memory_limit'   => ini_get('memory_limit'),
 		'server'         => $_SERVER['SERVER_SOFTWARE'] ?? '',
+		// which machine the site runs on, so the hub can show the host and group sites that share a server
+		'host'           => function_exists('gethostname') ? (string) @gethostname() : '',
+		'ip'             => (string) ($_SERVER['SERVER_ADDR'] ?? ''),
 	];
 	// read from disk, not a constant: right after a self-update the old code is still in memory
 	$connector = get_file_data(__FILE__, ['v' => 'Version'])['v'];
