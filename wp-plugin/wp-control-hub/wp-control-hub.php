@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.1
+ * Version: 0.13.2
  * Requires PHP: 7.4
  */
 
@@ -1263,7 +1263,9 @@ function wpch_backup_start(array &$s) {
 	if ($only === null) $only = array_column(array_filter($updates, fn($u) => empty($u['premium'])), 'id');
 	$update = !empty($args['update']) && array_intersect(array_column($updates, 'id'), $only);
 	// rolling back after an update needs the database; files are snapshotted separately
-	$scope = $update ? 'both' : (in_array($args['scope'] ?? '', ['db', 'files'], true) ? $args['scope'] : 'both');
+	// before updates the database is enough when the hub asks for it: an update's rollback puts files back from its own
+	// copies of the folders it replaces, and the database from this export. A files-only backup can't roll back.
+	$scope = in_array($args['scope'] ?? '', $update ? ['db'] : ['db', 'files'], true) ? $args['scope'] : 'both';
 	$s += ['only' => array_values($only), 'update' => (bool) $update, 'scope' => $scope, 'volumes' => [], 'part' => 1, 'size' => 0, 'chunks' => 0, 'packed' => 0, 'done' => 0, 'total' => 0, 'listpos' => 0];
 	if ($scope === 'files') {
 		$s['stage'] = 'list';

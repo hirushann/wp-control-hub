@@ -722,23 +722,44 @@ test("schedule: what each half-hour tick starts, in the chosen time zone", async
   assert.equal(nextRun({ ...DEFAULT_SCHEDULE, backup: "off" }, "backup", 0), null);
 });
 
-test("retention: keep the last N days plus one long-term copy; nothing deleted without a rule", async () => {
-  const { expiredBackups, pruneBackups, useConnect } = await import("./hub.ts").then(async (h) => ({ ...h, ...(await import("./ftps.ts")) }));
+test("retention: first full backup forever, one full a month for N months, daily backups N days; nothing deleted without a rule", async () => {
+  const { expiredBackups, pruneBackups, useConnect, scheduledScope, DEFAULT_PLAN } = await import("./hub.ts").then(async (h) => ({ ...h, ...(await import("./ftps.ts")) }));
   const day = 86_400_000;
-  const now = 100 * day;
-  const daily = Array.from({ length: 40 }, (_, i) => ({ id: 40 - i, created_at: now - i * day })); // newest first, one a day for 40 days
-  const ids = (l: { id: number }[]) => l.map((b) => b.id);
-  assert.deepEqual(ids(expiredBackups(daily, { days: 7, old: 0 }, now)), ids(daily.slice(7)), "younger than 7 days stay");
-  const kept = (r: { days: number; old: number }, list = daily) => ids(list.filter((b) => !expiredBackups(list, r, now).includes(b)));
-  assert.deepEqual(kept({ days: 7, old: 30 }), [40, 39, 38, 37, 36, 35, 34, 10], "plus the newest one at least 30 days old");
-  assert.deepEqual(kept({ days: 3, old: 30 }, daily.slice(0, 10)), [40, 39, 38, 31], "none that old yet: the oldest stays, to become it");
-  assert.deepEqual(kept({ days: 7, old: 30 }, daily.slice(0, 5)), [40, 39, 38, 37, 36], "all younger: nothing to delete");
-  assert.deepEqual(kept({ days: 7, old: 0 }, daily.slice(20)), [20], "a site that stopped backing up keeps its newest backup");
+  const now = Date.UTC(2027, 5, 15, 3); // 15 Jun 2027
+  // 200 days, newest first: a database backup every day, a full one on the 1st of each month; the very first is full too
+  const list = Array.from({ length: 200 }, (_, i) => {
+    const t = now - i * day;
+    return { id: 200 - i, created_at: t, scope: new Date(t).getUTCDate() === 1 || i === 199 ? "both" : "db" };
+  });
+  const kept = (r: { days: number; months: number; initial: boolean }, l = list) =>
+    l.filter((b) => !expiredBackups(l, r, now).includes(b)).map((b) => `${new Date(b.created_at).toISOString().slice(0, 10)} ${b.scope}`);
+  const k = kept({ days: 7, months: 3, initial: true });
+  assert.deepEqual(k.slice(0, 7), Array.from({ length: 7 }, (_, i) => `${new Date(now - i * day).toISOString().slice(0, 10)} db`), "the last 7 days");
+  assert.deepEqual(k.slice(7), ["2027-06-01 both", "2027-05-01 both", "2027-04-01 both", "2026-11-28 both"], "this month and the 2 before, plus the first full backup");
+  assert.deepEqual(kept({ days: 7, months: 3, initial: false }).slice(7), ["2027-06-01 both", "2027-05-01 both", "2027-04-01 both"], "first one not kept");
+  assert.equal(kept({ days: 7, months: 0, initial: false }).length, 7 + 8, "months 0: every month's full backup (Nov–Jun), forever");
+  const stopped = list.slice(100).map((b) => ({ ...b, scope: "db" }));
+  assert.deepEqual(kept({ days: 7, months: 3, initial: true }, stopped).length, 1, "a site that stopped backing up keeps its newest");
+  const old = [{ id: 2, created_at: now - 40 * day, scope: "db" }, { id: 1, created_at: now - 300 * day }];
+  assert.equal(expiredBackups(old, { days: 7, months: 1, initial: false }, now).length, 0, "the newest full backup always stays (no scope = full, from before scopes)");
+
+  // what a scheduled backup holds: full for a site without one, on the month's day (or the first run after it), else the database
+  const at = (iso: string) => Date.parse(iso);
+  const p = DEFAULT_PLAN;
+  assert.equal(scheduledScope(p, "UTC", at("2027-06-10T02:00:00Z")), "both", "no full backup yet");
+  assert.equal(scheduledScope(p, "UTC", at("2027-06-10T02:00:00Z"), at("2027-06-01T02:05:00Z")), "db");
+  assert.equal(scheduledScope(p, "UTC", at("2027-07-01T02:00:00Z"), at("2027-06-01T02:05:00Z")), "both", "the 1st");
+  assert.equal(scheduledScope(p, "UTC", at("2027-07-03T02:00:00Z"), at("2027-06-01T02:05:00Z")), "both", "missed the 1st: catches up");
+  assert.equal(scheduledScope({ ...p, monthDay: 15 }, "UTC", at("2027-07-10T02:00:00Z"), at("2027-06-16T02:00:00Z")), "db", "the 15th hasn't come yet");
+  assert.equal(scheduledScope({ ...p, monthDay: 15 }, "UTC", at("2027-01-10T02:00:00Z"), at("2026-12-01T02:00:00Z")), "both", "last month's 15th was missed");
+  assert.equal(scheduledScope({ ...p, monthly: false }, "UTC", at("2027-07-01T02:00:00Z"), at("2027-01-01T02:00:00Z")), "db");
+  assert.equal(scheduledScope({ ...p, daily: "both" }, "UTC", at("2027-07-02T02:00:00Z"), at("2027-07-01T02:00:00Z")), "both");
+  assert.equal(scheduledScope(p, "Asia/Colombo", at("2027-06-30T20:30:00Z"), at("2027-06-01T00:00:00Z")), "both", "1 July 02:00 in Colombo is still 30 June in UTC");
 
   // pruning over WebDAV: deletes every piece, then hides the backup; a failed delete leaves it listed
   const rows = [
     { id: 3, site_id: "s1", created_at: now, data: JSON.stringify({ key: "sb:c.zip", parts: 1 }) },
-    { id: 2, site_id: "s1", created_at: now - day, data: JSON.stringify({ key: "sb:b.zip", parts: 2 }) },
+    { id: 2, site_id: "s1", created_at: now - day, data: JSON.stringify({ key: "sb:b.zip", parts: 2, scope: "db" }) },
     { id: 1, site_id: "s2", created_at: now - day, data: JSON.stringify({ key: "sb:x.zip", parts: 1 }) },
   ];
   let retention: string | null = null;
@@ -764,7 +785,7 @@ test("retention: keep the last N days plus one long-term copy; nothing deleted w
   try {
     assert.equal(await pruneBackups(env, now), 0, "no rule saved: keep everything");
     assert.deepEqual(deleted, []);
-    retention = JSON.stringify({ days: 1, old: 0 });
+    retention = JSON.stringify({ days: 1, months: 12, initial: true });
     assert.equal(await pruneBackups(env, now), 1);
     assert.deepEqual(deleted, ["DELETE https://box.example/wpch/s1/b.zip.p001", "DELETE https://box.example/wpch/s1/b.zip.p002"]);
     assert.deepEqual(marked, [[now, 2]], "marked deleted, so lists and restores skip it");
@@ -1111,6 +1132,19 @@ test("connector steps: back up, restore, undo a restore that broke the site, rol
     setup(); health([null]);
     assert.deepEqual(last(runJob("backup", { name: "v.zip", upload: upload("v.zip"), update: true }, updates).reports, "update").data, { updated: ["acme/main.php"], failed: [], errors: [], rolled_back: false });
     assert.equal(snap().blogname, "changed by update");
+
+    // a database-only backup is enough to roll an update back (connector 0.13.2+); a files-only one isn't allowed
+    setup(); health(["https://x.test/ shows a critical error"]);
+    const pre2 = snap();
+    const r5 = runJob("backup", { name: "w.zip", upload: upload("w.zip"), update: true, scope: "db" }, updates).reports;
+    assert.equal(last(r5, "backup").data.scope, "db");
+    assert.equal(last(r5, "update").data.rolled_back, true);
+    const s5 = snap();
+    assert.deepEqual(s5.files, pre2.files, "plugin folder put back from the update's own copy");
+    assert.deepEqual(s5.tables, pre2.tables, "database put back from the export");
+    noLeftovers(s5);
+    setup(); health([null]);
+    assert.equal(last(runJob("backup", { name: "x.zip", upload: upload("x.zip"), update: true, scope: "files" }, updates).reports, "backup").data.scope, "both");
   } finally {
     hub.kill();
     db.kill();
@@ -1245,12 +1279,14 @@ test("sending to many sites: one queue message per site, then at most 5 at once"
     SENDS: { sendBatch: async (b: { body: { site: string; steps: unknown[] } }[]) => void sent.push(...b.map((m) => m.body)) },
     DB: { prepare: (sql: string) => ({
       bind: () => ({ first: async () => (sql.includes("settings") ? null : null) }),
-      all: async () => ({ results: sql.includes("FROM sites") ? [{ id: "a" }, { id: "b" }] : [] }),
+      all: async () => ({ results: sql.includes("FROM sites") ? [{ id: "a" }, { id: "b" }]
+        : sql.includes("max(created_at)") ? [{ site_id: "a", t: Date.UTC(2026, 11, 1, 2, 5) }] : [] }), // a: full backup on the 1st
     }) },
   } as unknown as Env;
   await runScheduled(env, Date.UTC(2026, 11, 6, 2, 0)); // 02:00 UTC: the default schedule's check + backup & update (no scan that day)
   assert.deepEqual(sent.map((m) => m.site), ["a", "b"]);
-  assert.deepEqual(sent[0].steps, [{ cmd: "status", job: "Checking for updates" }, { backup: true, update: true }]);
+  assert.deepEqual(sent[0].steps, [{ cmd: "status", job: "Checking for updates" }, { backup: true, update: true, scope: "db" }], "daily: the database");
+  assert.deepEqual(sent[1].steps[1], { backup: true, update: true, scope: "both" }, "b has no full backup yet");
 });
 
 test("delete backups by month or date range: UTC days, both ends included, a site's newest always stays", async () => {

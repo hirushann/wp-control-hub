@@ -7,7 +7,7 @@ export type Report = { id: number; site_id: string; type: string; ok: number; da
 
 export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings"];
 // connector plugin version this hub serves at /wp-control-hub.zip; must match the plugin header (checked in hub.test.ts)
-export const PLUGIN_VERSION = "0.13.1";
+export const PLUGIN_VERSION = "0.13.2";
 export type BackupScope = "both" | "db" | "files";
 const enc = new TextEncoder();
 
@@ -279,9 +279,10 @@ export async function driveToken(env: Env) {
 
 // update=true: plugin backs up, uploads, runs updates, health-checks, auto-rolls back on failure
 // only: update ids to install (plugin file, theme slug, "core"); omitted = all pending
-// scope: what to back up; updates always take a full backup so they can roll back
+// scope: what to back up. Before updates the database is enough: an update's rollback puts files back from its own
+// copies of the folders it replaces, and only needs the database export (connector 0.13.2+; older ones back up all)
 export async function backup(env: Env, site: Site, update: boolean, only?: string[], scope: BackupScope = "both") {
-  if (update) scope = "both";
+  if (update && scope === "files") scope = "both";
   const name = `${host(site.url)}_${new Date().toISOString().replace(/[:.]/g, "-")}${scope === "both" ? "" : `_${scope}`}.zip`;
   // no backup → no update either; say why in Activity instead of failing silently
   if (!(await storageConfig(env))) {
@@ -712,7 +713,7 @@ export function localTime(tz: string, at: number) {
       .formatToParts(at).map((p) => [p.type, p.value]),
   );
   const [y, m, d] = [Number(parts.year), Number(parts.month), Number(parts.day)];
-  return { hour: Number(parts.hour) % 24, minute: Number(parts.minute), weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday), dayNo: Date.UTC(y, m - 1, d) / 86_400_000 };
+  return { hour: Number(parts.hour) % 24, minute: Number(parts.minute), weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday), dayNo: Date.UTC(y, m - 1, d) / 86_400_000, y, m, d };
 }
 
 const onDay = (every: Every, day: number, t: ReturnType<typeof localTime>) => (every === 7 ? t.weekday === day : t.dayNo % every === 0);
@@ -748,12 +749,48 @@ export async function runScheduled(env: Env, at = Date.now()) {
   }
   if (!due.check && !due.backup && !due.scan) return;
   const { results: sites } = await env.DB.prepare("SELECT id FROM sites").all<{ id: string }>();
-  const steps: Step[] = [
+  const [plan, lastFull] = due.backup ? await Promise.all([getBackupPlan(env), lastFullBackups(env)]) : [DEFAULT_PLAN, new Map<string, number>()];
+  await enqueueSends(env, sites.map((site) => ({ site: site.id, steps: [
     ...(due.check ? [{ cmd: "status", job: JOBS.status }] : []),
-    ...(due.backup ? [{ backup: true as const, update: s.backup === "update" }] : []),
+    ...(due.backup ? [{ backup: true as const, update: s.backup === "update", scope: scheduledScope(plan, s.tz, at, lastFull.get(site.id)) }] : []),
     ...(due.scan ? [{ cmd: "scan", job: JOBS.scan }] : []),
-  ];
-  await enqueueSends(env, sites.map((site) => ({ site: site.id, steps })));
+  ] })));
+}
+
+/* ---------- Backup plan: what the scheduled backups contain ----------
+   Daily backups hold the database only (small; plenty to undo a bad update, see backup()), and once a month a site
+   gets a full backup (database + files). A site with no full backup on the box gets one at the next run, whatever the
+   day: that first one is kept forever by retention. A run missed on the month's day catches up at the next run. */
+export type BackupPlan = { daily: "db" | "both"; monthly: boolean; monthDay: number };
+export const PLAN_KEY = "backup_plan";
+export const DEFAULT_PLAN: BackupPlan = { daily: "db", monthly: true, monthDay: 1 };
+
+export async function getBackupPlan(env: Env): Promise<BackupPlan> {
+  const saved = await getSetting(env, PLAN_KEY);
+  const p = saved ? (JSON.parse(saved) as Partial<BackupPlan>) : {};
+  return {
+    daily: p.daily === "both" ? "both" : "db",
+    monthly: p.monthly ?? DEFAULT_PLAN.monthly,
+    monthDay: Number.isInteger(p.monthDay) && p.monthDay! >= 1 && p.monthDay! <= 28 ? p.monthDay! : DEFAULT_PLAN.monthDay,
+  };
+}
+
+// each site's newest full backup still on the storage
+async function lastFullBackups(env: Env) {
+  const { results } = await env.DB.prepare(
+    "SELECT site_id, max(created_at) t FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' AND coalesce(json_extract(data, '$.scope'), 'both') = 'both' GROUP BY site_id",
+  ).all<{ site_id: string; t: number }>();
+  return new Map(results.map((r) => [r.site_id, r.t]));
+}
+
+// what a scheduled backup at `at` holds for a site whose newest full backup is from `lastFull` (dates in the schedule's zone)
+export function scheduledScope(p: BackupPlan, tz: string, at: number, lastFull?: number): BackupScope {
+  if (!lastFull || p.daily === "both") return "both";
+  if (!p.monthly) return "db";
+  const t = localTime(tz, at), f = localTime(tz, lastFull);
+  // the month's day most recently reached: this month's, or last month's while it hasn't come yet
+  const [y, m] = t.d >= p.monthDay ? [t.y, t.m] : t.m === 1 ? [t.y - 1, 12] : [t.y, t.m - 1];
+  return f.y * 10_000 + f.m * 100 + f.d < y * 10_000 + m * 100 + p.monthDay ? "both" : "db";
 }
 
 /* ---------- Sending to many sites ----------
@@ -762,7 +799,7 @@ export async function runScheduled(env: Env, at = Date.now()) {
    "timed out" without ever being sent. So bulk sends and the schedule put one message per site on a Cloudflare Queue
    (wrangler.jsonc "queues"); worker.ts takes them 5 at a time, each batch in its own invocation with its own time limit. */
 // quiet: no "started" marker (the next step of a job that is already showing as running)
-export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number; quiet?: boolean; tries?: number } | { backup: true; update: boolean };
+export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number; quiet?: boolean; tries?: number } | { backup: true; update: boolean; scope?: BackupScope };
 export type SendMessage = { site: string; steps: Step[] };
 export const SEND_BATCH = 5; // under the 6-connection limit; also wrangler.jsonc max_batch_size
 
@@ -783,7 +820,7 @@ export async function runSend(env: Env, m: SendMessage) {
   const site = await getSite(env, m.site);
   if (!site) return; // removed since it was queued
   for (const step of m.steps) {
-    if ("backup" in step) await backup(env, site, step.update);
+    if ("backup" in step) await backup(env, site, step.update, undefined, step.scope);
     else if (step.quiet) {
       const tries = step.tries ?? 0, delaySeconds = STEP_RETRY_SECONDS[tries];
       const later = env.SENDS && delaySeconds
@@ -806,27 +843,42 @@ export async function enqueueSends(env: Env, messages: SendMessage[]) {
 }
 
 /* ---------- Retention: which backups to delete from the storage ----------
-   Keep each site's backups from the last `days` days (and always its newest, even if the site stopped backing up),
-   plus (old > 0) one long-term copy: the newest backup at least `old` days old, or, while none is that old yet, the
-   oldest one, which will become it. Without a saved rule nothing is deleted. */
+   Per site: the first full backup forever (initial), the full backup of each of the last `months` calendar months
+   (0 = every month, forever; the month's first full backup, UTC), and every other backup (the daily database
+   backups, extra full ones) for `days` days. A site's newest backup and newest full backup are always kept, even if
+   the site stopped backing up. Without a saved rule nothing is deleted. */
 
-export type Retention = { days: number; old: number };
+export type Retention = { days: number; months: number; initial: boolean };
 export const RETENTION_KEY = "retention";
+export const DEFAULT_RETENTION: Retention = { days: 30, months: 12, initial: true };
 
 export async function getRetention(env: Env): Promise<Retention | null> {
   const saved = await getSetting(env, RETENTION_KEY);
   const r = saved ? (JSON.parse(saved) as Partial<Retention>) : null;
-  return r && Number(r.days) >= 1 ? { days: Number(r.days), old: Number(r.old) || 0 } : null; // anything else: keep everything
+  if (!r || !(Number(r.days) >= 1)) return null; // anything else: keep everything
+  return { days: Number(r.days), months: Number.isInteger(r.months) ? Number(r.months) : DEFAULT_RETENTION.months, initial: r.initial ?? true };
 }
 
-type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number; size?: number };
+type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number; size?: number; scope?: string | null };
 
-// backups newest first → the ones to delete
-export function expiredBackups<T extends { created_at: number }>(backups: T[], r: Retention, now: number): T[] {
-  const rest = backups.slice(1).filter((b) => now - b.created_at >= r.days * 86_400_000);
-  if (!r.old || !rest.length) return rest;
-  const longTerm = rest.find((b) => now - b.created_at >= r.old * 86_400_000) ?? rest[rest.length - 1];
-  return rest.filter((b) => b !== longTerm);
+// one site's backups, newest first → the ones to delete (scope missing = a full backup from before scopes)
+export function expiredBackups<T extends { created_at: number; scope?: string | null }>(backups: T[], r: Retention, now: number): T[] {
+  if (!backups.length) return [];
+  const fulls = backups.filter((b) => (b.scope ?? "both") === "both");
+  const keep = new Set<T>([backups[0]]);
+  if (fulls.length) {
+    keep.add(fulls[0]);
+    if (r.initial) keep.add(fulls[fulls.length - 1]);
+  }
+  const month = (t: number) => new Date(t).getUTCFullYear() * 12 + new Date(t).getUTCMonth();
+  const seen = new Set<number>();
+  for (const b of [...fulls].reverse()) {
+    const m = month(b.created_at);
+    if (seen.has(m)) continue;
+    seen.add(m);
+    if (!r.months || month(now) - m < r.months) keep.add(b);
+  }
+  return backups.filter((b) => !keep.has(b) && now - b.created_at >= r.days * 86_400_000);
 }
 
 async function deleteStored(s: Storage, items: StoredBackup[], deleted: (b: StoredBackup) => Promise<void>) {
@@ -917,8 +969,8 @@ export function spaceSummary(space: Pick<BoxSpace, "free" | "used">, size: numbe
 // what the storage holds now, and what the retention rule `r` would delete at the next clean-up
 export async function storedBackupStats(env: Env, r: Retention | null, now = Date.now()) {
   const { results } = await env.DB.prepare(
-    "SELECT site_id, created_at, json_extract(data, '$.size') size FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' ORDER BY id DESC",
-  ).all<{ site_id: string; created_at: number; size: number }>();
+    "SELECT site_id, created_at, json_extract(data, '$.size') size, json_extract(data, '$.scope') scope FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' ORDER BY id DESC",
+  ).all<{ site_id: string; created_at: number; size: number; scope: string | null }>();
   const bySite = new Map<string, typeof results>();
   for (const row of results) bySite.set(row.site_id, [...(bySite.get(row.site_id) ?? []), row]);
   const expired = r ? [...bySite.values()].flatMap((list) => expiredBackups(list, r, now)) : [];
@@ -935,9 +987,9 @@ async function storedBySite(env: Env, now: number) {
   const restoring = new Set(runningJobs(await recentReports(env, now), now).filter((j) => j.kind === "restore").map((j) => j.site_id));
   const bySite = new Map<string, StoredBackup[]>();
   for (const row of results) {
-    const d = JSON.parse(row.data) as { key: string; parts?: number; size?: number };
+    const d = JSON.parse(row.data) as { key: string; parts?: number; size?: number; scope?: string };
     const list = bySite.get(row.site_id) ?? [];
-    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1, size: Number(d.size) || 0 });
+    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1, size: Number(d.size) || 0, scope: d.scope ?? null });
     bySite.set(row.site_id, list);
   }
   return { bySite, restoring };

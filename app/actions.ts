@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, PLAN_KEY, type BackupPlan } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -403,17 +403,23 @@ export async function saveSchedule(form: FormData) {
 }
 
 // Settings → Backup retention. "all" removes the rule: nothing is deleted.
+// Settings → Backup plan & retention: what the scheduled backups hold, and which backups are kept
 export async function saveRetention(form: FormData) {
   await requireSuper();
+  const fail = (msg: string) => redirect(`/settings?retentionError=${encodeURIComponent(msg)}#retention`);
+  const monthDay = Number(form.get("monthDay"));
+  if (!Number.isInteger(monthDay) || monthDay < 1 || monthDay > 28) fail("Pick a day of the month from 1 to 28.");
+  const plan: BackupPlan = { daily: form.get("daily") === "both" ? "both" : "db", monthly: !!form.get("monthly"), monthDay };
   if (form.get("mode") === "all") {
+    await putSetting(env(), PLAN_KEY, JSON.stringify(plan));
     await env().DB.prepare("DELETE FROM settings WHERE k = ?").bind(RETENTION_KEY).run();
     redirect("/settings?retained=1#retention");
   }
-  const days = Number(form.get("days"));
-  const old = form.get("keepOld") ? Number(form.get("old")) : 0;
-  if (!Number.isInteger(days) || days < 1 || days > 365) redirect(`/settings?retentionError=${encodeURIComponent("Keep backups for 1 to 365 days.")}#retention`);
-  if (!Number.isInteger(old) || (old && (old <= days || old > 730))) redirect(`/settings?retentionError=${encodeURIComponent(`The older backup must be older than ${days} days, and at most 730 days.`)}#retention`);
-  await putSetting(env(), RETENTION_KEY, JSON.stringify({ days, old }));
+  const days = Number(form.get("days")), months = Number(form.get("months"));
+  if (!Number.isInteger(days) || days < 1 || days > 365) fail("Keep daily backups for 1 to 365 days.");
+  if (!Number.isInteger(months) || months < 0 || months > 120) fail("Keep monthly backups for 0 (forever) to 120 months.");
+  await putSetting(env(), PLAN_KEY, JSON.stringify(plan));
+  await putSetting(env(), RETENTION_KEY, JSON.stringify({ days, months, initial: !!form.get("initial") }));
   redirect("/settings?retained=1#retention");
 }
 

@@ -5,7 +5,7 @@ import { SubmitButton } from "@/app/buttons";
 import { Badge, bytes, Card, fmtDate, fmtDay, inputClass, Shell, Skeleton } from "@/app/ui";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { connection } from "next/server";
-import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
+import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
 
 export const metadata = { title: "Settings · WP Control Hub" };
 
@@ -28,7 +28,7 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
   const me = await currentUser();
   if (me?.role !== "super") notFound();
   const env = getCloudflareContext().env as Env;
-  const [sp, storage, inDashboard, schedule, retention] = await Promise.all([searchParams, storageConfig(env), getSetting(env, STORAGE_KEY), getSchedule(env), getRetention(env)]);
+  const [sp, storage, inDashboard, schedule, retention, plan] = await Promise.all([searchParams, storageConfig(env), getSetting(env, STORAGE_KEY), getSchedule(env), getRetention(env), getBackupPlan(env)]);
   const { error, saved, tested } = sp;
   const [stats, historyDays, history] = await Promise.all([storedBackupStats(env, retention), getHistoryDays(env), historyStats(env)]);
   // what's in use now; with nothing saved, prefill the address and username from wrangler.jsonc
@@ -121,46 +121,83 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
       </Card>
 
       <section id="retention" className="scroll-mt-20 lg:col-span-2">
-        <Card title="Backup retention" action={retention ? <Badge tone="ok">Keeping {retention.days} days{retention.old ? ` + 1 older` : ""}</Badge> : <Badge tone="warn">Keeping everything</Badge>}>
+        <Card title="Backup plan & retention" action={retention
+          ? <Badge tone="ok">{`Daily ${retention.days} days · monthly ${retention.months ? `${retention.months} months` : "forever"}${retention.initial ? " · first forever" : ""}`}</Badge>
+          : <Badge tone="warn">Keeping everything</Badge>}>
           {sp.retentionError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">{String(sp.retentionError)}</p>}
           {sp.retained && <p role="status" className="mb-4 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">Saved. {retention ? `Old backups are deleted at ${pad(((schedule.hour + 23) % 24))}:00 (${schedule.tz}), an hour before the backups.` : "Nothing will be deleted."}</p>}
           <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
             The Storage Box holds <span className="font-medium text-zinc-900 dark:text-zinc-100">{stats.count} backups{stats.count > 0 && ` (${bytes(stats.size)})`}</span> of {stats.sites} sites.
             {retention && (stats.expired ? <> The next clean-up deletes <span className="font-medium text-zinc-900 dark:text-zinc-100">{stats.expired} ({bytes(stats.expiredSize)})</span>.</> : " Nothing to delete right now.")}
           </p>
-          <form action={saveRetention} className="group/ret space-y-4">
-            <fieldset className="grid gap-2 sm:grid-cols-2">
-              <legend className="sr-only">Which backups to keep</legend>
-              <label className={option}>
-                <input type="radio" name="mode" value="all" defaultChecked={!retention} className="mt-0.5 accent-indigo-600" />
-                <span><span className="block text-sm font-medium">Keep every backup</span><span className="block text-xs text-zinc-500">Nothing is ever deleted; the box keeps filling up.</span></span>
-              </label>
-              <label className={option}>
-                <input type="radio" name="mode" value="limit" defaultChecked={Boolean(retention)} className="mt-0.5 accent-indigo-600" />
-                <span><span className="block text-sm font-medium">Delete older backups</span><span className="block text-xs text-zinc-500">Choose how many days to keep.</span></span>
-              </label>
-            </fieldset>
-            {/* hidden while "Keep every backup" is picked; plain CSS, so it works before any script loads */}
-            <div className="space-y-4 group-has-[input[value=all]:checked]/ret:hidden">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label htmlFor="days" className="block text-sm font-medium">Keep backups for (days)</label>
-                  <input id="days" name="days" type="number" min={1} max={365} defaultValue={retention?.days ?? 14} className={inputClass} />
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="old" className="block text-sm font-medium">
-                    <input type="checkbox" name="keepOld" defaultChecked={retention ? retention.old > 0 : true} className="mr-2 accent-indigo-600" />
-                    Also keep one older backup, about this many days old
-                  </label>
-                  <input id="old" name="old" type="number" min={2} max={730} defaultValue={retention?.old || 60} className={inputClass} />
-                </div>
+          <form action={saveRetention} className="group/ret space-y-6">
+            <div className="space-y-3">
+              <h3 className="text-sm font-semibold">What the scheduled backups contain</h3>
+              <fieldset className="grid gap-2 sm:grid-cols-2">
+                <legend className="sr-only">Daily backups</legend>
+                <label className={option}>
+                  <input type="radio" name="daily" value="db" defaultChecked={plan.daily === "db"} className="mt-0.5 accent-indigo-600" />
+                  <span><span className="block text-sm font-medium">Daily: database only <span className="font-normal text-zinc-500">(default)</span></span><span className="block text-xs text-zinc-500">Small and fast. Enough to undo a bad update: updated plugins and themes are put back from their own copies.</span></span>
+                </label>
+                <label className={option}>
+                  <input type="radio" name="daily" value="both" defaultChecked={plan.daily === "both"} className="mt-0.5 accent-indigo-600" />
+                  <span><span className="block text-sm font-medium">Daily: database + files</span><span className="block text-xs text-zinc-500">A full backup every time; uses far more space.</span></span>
+                </label>
+              </fieldset>
+              <div className="flex flex-wrap items-center gap-2 text-sm group-has-[input[name=daily][value=both]:checked]/ret:opacity-50">
+                <label className="inline-flex items-center gap-2">
+                  <input type="checkbox" name="monthly" defaultChecked={plan.monthly} className="size-4 accent-indigo-600" />
+                  One full backup (database + files) a month, on day
+                </label>
+                <label htmlFor="monthDay" className="sr-only">Day of the month</label>
+                <select id="monthDay" name="monthDay" defaultValue={plan.monthDay} className={`${inputClass} w-20`}>
+                  {Array.from({ length: 28 }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
+                </select>
               </div>
               <p className="text-xs text-zinc-500">
-                Example: 14 and 60 keeps every backup from the last 14 days, plus one from about two months ago, so you can still go back before a problem nobody noticed for weeks.
-                A site’s newest backup is always kept, even if it’s older. Deleted backups are removed from the Storage Box and from the lists; they can’t be brought back.
+                A site with no full backup on the Storage Box (a new site, say) gets one at the next run, whatever the day. A run missed on the month’s day catches up at the next one.
+                Backups run at the time set under Schedule; “Back up now” buttons still make whatever you pick.
               </p>
             </div>
-            <SubmitButton variant="primary">Save retention</SubmitButton>
+
+            <div className="space-y-3">
+              <h3 className="text-sm font-semibold">Which backups to keep</h3>
+              <fieldset className="grid gap-2 sm:grid-cols-2">
+                <legend className="sr-only">Which backups to keep</legend>
+                <label className={option}>
+                  <input type="radio" name="mode" value="all" defaultChecked={!retention} className="mt-0.5 accent-indigo-600" />
+                  <span><span className="block text-sm font-medium">Keep every backup</span><span className="block text-xs text-zinc-500">Nothing is ever deleted; the box keeps filling up.</span></span>
+                </label>
+                <label className={option}>
+                  <input type="radio" name="mode" value="limit" defaultChecked={Boolean(retention)} className="mt-0.5 accent-indigo-600" />
+                  <span><span className="block text-sm font-medium">Delete by these rules</span><span className="block text-xs text-zinc-500">First backup, monthly and daily backups, each kept as long as you choose.</span></span>
+                </label>
+              </fieldset>
+              {/* hidden while "Keep every backup" is picked; plain CSS, so it works before any script loads */}
+              <div className="space-y-4 group-has-[input[value=all]:checked]/ret:hidden">
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" name="initial" defaultChecked={retention?.initial ?? DEFAULT_RETENTION.initial} className="mt-0.5 size-4 accent-indigo-600" />
+                  <span><span className="font-medium">Keep each site’s first full backup forever</span> <span className="text-zinc-500">(default)</span><span className="block text-xs text-zinc-500">The site as it was when the hub first backed it up, to go back to whatever happens later.</span></span>
+                </label>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label htmlFor="months" className="block text-sm font-medium">Keep monthly full backups for (months)</label>
+                    <input id="months" name="months" type="number" min={0} max={120} defaultValue={retention?.months ?? DEFAULT_RETENTION.months} className={inputClass} />
+                    <p className="text-xs text-zinc-500">0 keeps every month’s full backup forever.</p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="days" className="block text-sm font-medium">Keep daily backups for (days)</label>
+                    <input id="days" name="days" type="number" min={1} max={365} defaultValue={retention?.days ?? DEFAULT_RETENTION.days} className={inputClass} />
+                    <p className="text-xs text-zinc-500">Every other backup: the daily ones, and full ones made by hand.</p>
+                  </div>
+                </div>
+                <p className="text-xs text-zinc-500">
+                  A month’s full backup is the first full one made that month (UTC). A site’s newest backup and newest full backup are always kept, even if they’re older.
+                  Deleted backups are removed from the Storage Box and from the lists; they can’t be brought back.
+                </p>
+              </div>
+            </div>
+            <SubmitButton variant="primary">Save backup plan</SubmitButton>
           </form>
         </Card>
       </section>

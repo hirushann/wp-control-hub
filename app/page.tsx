@@ -155,7 +155,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
     const fails = updateFailures(lastUpdate ? [lastUpdate] : []);
     const failedUpdates = (st?.updates ?? []).filter((u: { id?: string }) => u.id && fails.has(u.id)).length;
     const attention = siteAttention({ info: st?.info, findings, pending, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now, lowDisk: disk.low });
-    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info, s.host), shared: 0, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
+    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info, s.host), shared: 0, backupOk: r("backup")?.ok === 1, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
   });
   // sites per machine, across all sites (they share its limits whatever the filter)
   const onServer = new Map<string, number>();
@@ -256,7 +256,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
                 <td className="px-5 py-3.5">
                   <SiteName x={x} />
                   {x.running.length > 0 && <div className="mt-2"><RunningJobs jobs={x.running} /></div>}
-                  {x.unconnected && <div className="mt-2"><Badge tone="bad">Not connected</Badge></div>}
+                  {x.unconnected ? <div className="mt-2"><Badge tone="bad">Not connected</Badge></div> : x.backupOk && <div className="mt-2"><ConnectedBadge /></div>}
                 </td>
                 {showOrg && <td className="px-5 py-3.5 text-zinc-600 dark:text-zinc-400">{x.org ?? <Muted>–</Muted>}</td>}
                 <td className="px-5 py-3.5"><HealthBadge tone={x.attention.tone} items={x.attention.items} /></td>
@@ -282,7 +282,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
                 {showOrg && x.org && <Badge tone="muted">{x.org}</Badge>}
                 <HealthBadge tone={x.attention.tone} items={x.attention.items} />
                 <RunningJobs jobs={x.running} />
-                {x.unconnected && <Badge tone="bad">Not connected</Badge>}
+                {x.unconnected ? <Badge tone="bad">Not connected</Badge> : x.backupOk && <ConnectedBadge />}
                 {x.findings > 0 && <Badge tone="bad">{x.findings} finding{x.findings > 1 ? "s" : ""}</Badge>}
                 {x.pending > 0 && <Badge tone="warn">{x.pending} pending</Badge>}
                 {x.failedUpdates > 0 && <Badge tone="bad">{x.failedUpdates} update{x.failedUpdates > 1 ? "s" : ""} failed</Badge>}
@@ -328,6 +328,11 @@ function SiteName({ x }: { x: { s: { id: string; url: string }; name?: string; s
       </div>
     </div>
   );
+}
+
+// the whole chain works: the hub reaches the site, and its latest backup made it to the Storage Box
+function ConnectedBadge() {
+  return <Badge tone="ok" title="The site's latest backup succeeded">Connected</Badge>;
 }
 
 function HealthBadge({ tone, items }: { tone: Tone; items: string[] }) {
