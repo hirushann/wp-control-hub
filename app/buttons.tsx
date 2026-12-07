@@ -148,9 +148,11 @@ export function BulkBar({ action, org, total, shown, filters, setHost, hostOptio
       {setHost && picked > 0 && (
         <span className="inline-flex items-center gap-1.5">
           <label htmlFor="bulk_host" className="sr-only">Host for the selected sites</label>
-          <input id="bulk_host" name="set_host" list="host_options" placeholder="Host, e.g. Pressable" maxLength={40}
-            className="h-9 w-44 rounded-lg border border-zinc-300 bg-white px-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-900" />
-          <datalist id="host_options">{hostOptions.map((h) => <option key={h} value={h} />)}</datalist>
+          <select id="bulk_host" name="set_host" defaultValue={hostOptions[0] ?? ""}
+            className="h-9 rounded-lg border border-zinc-300 bg-white px-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-900">
+            {hostOptions.map((h) => <option key={h} value={h}>{h}</option>)}
+            <option value="">Automatic</option>
+          </select>
           <SubmitButton name="cmd" value="sethost" formAction={setHost}>Set host</SubmitButton>
         </span>
       )}

@@ -1348,3 +1348,12 @@ test("site search: every word in some field, any case or accents", async () => {
   assert.ok(!siteMatches("daisies verpex", f));
   assert.ok(siteMatches("cafe", ["Café Noir", undefined, null]));
 });
+
+test("hosts list: defaults, no duplicates in any case, sorted", async () => {
+  const { addHost, DEFAULT_HOSTS } = await import("./hub.ts");
+  assert.deepEqual(DEFAULT_HOSTS, ["Hostinger", "Verpex", "Pressable"]);
+  assert.deepEqual(addHost(["Hostinger", "Verpex"], "  TransIP "), ["Hostinger", "TransIP", "Verpex"]);
+  const l = ["Hostinger"];
+  assert.equal(addHost(l, "hostinger"), l, "already there");
+  assert.equal(addHost(l, "   "), l, "nothing typed");
+});

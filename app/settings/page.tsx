@@ -1,11 +1,11 @@
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { currentUser, deleteBackupsInRange, saveBackupStorage, saveBoxSize, saveHistory, saveRetention, saveSchedule } from "@/app/actions";
+import { currentUser, deleteBackupsInRange, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
 import { SubmitButton } from "@/app/buttons";
 import { Badge, bytes, Card, fmtDate, fmtDay, inputClass, Shell, Skeleton } from "@/app/ui";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { connection } from "next/server";
-import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
+import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getHosts, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
 
 export const metadata = { title: "Settings · WP Control Hub" };
 
@@ -30,7 +30,7 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
   const env = getCloudflareContext().env as Env;
   const [sp, storage, inDashboard, schedule, retention, plan] = await Promise.all([searchParams, storageConfig(env), getSetting(env, STORAGE_KEY), getSchedule(env), getRetention(env), getBackupPlan(env)]);
   const { error, saved, tested } = sp;
-  const [stats, historyDays, history] = await Promise.all([storedBackupStats(env, retention), getHistoryDays(env), historyStats(env)]);
+  const [stats, historyDays, history, hosts] = await Promise.all([storedBackupStats(env, retention), getHistoryDays(env), historyStats(env), getHosts(env)]);
   // what's in use now; with nothing saved, prefill the address and username from wrangler.jsonc
   const url = storage?.url ?? env.STORAGEBOX_URL ?? "";
   const user = storage?.user ?? env.STORAGEBOX_USER ?? "";
@@ -209,6 +209,33 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
           </Suspense>
         </section>
       )}
+
+      <section id="hosts" className="scroll-mt-20 lg:col-span-2">
+        <Card title="Hosts" action={<Badge tone="muted">{hosts.length} host{hosts.length === 1 ? "" : "s"}</Badge>}>
+          {sp.hostsError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">{String(sp.hostsError)}</p>}
+          <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
+            The hosting companies you can pick for a site (on its page, or for ticked sites on the dashboard). Hostinger, Verpex and others are also recognised automatically from the server’s name.
+          </p>
+          <ul className="mb-4 flex flex-wrap gap-2">
+            {hosts.map((h) => (
+              <li key={h}>
+                <form action={saveHosts} className="inline-flex items-center gap-1 rounded-full border border-zinc-200 py-1 pr-1 pl-3 text-sm dark:border-zinc-700">
+                  {h}
+                  <input type="hidden" name="remove" value={h} />
+                  <button aria-label={`Remove ${h}`} title="Remove" className="grid size-6 place-items-center rounded-full text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10">×</button>
+                </form>
+              </li>
+            ))}
+            {!hosts.length && <li className="text-sm text-zinc-500">No hosts yet.</li>}
+          </ul>
+          <form action={saveHosts} className="flex max-w-md gap-2">
+            <label htmlFor="host_name" className="sr-only">New host</label>
+            <input id="host_name" name="name" required maxLength={40} placeholder="e.g. TransIP" className={inputClass} />
+            <SubmitButton variant="primary">Add host</SubmitButton>
+          </form>
+          <p className="mt-3 text-xs text-zinc-500">Removing a host only takes it off this list; sites already set to it keep it until you change them.</p>
+        </Card>
+      </section>
 
       <section id="history" className="scroll-mt-20 lg:col-span-2">
         <Card title="Activity history" action={<Badge tone="muted">{historyDays === null ? "Kept forever" : `Kept ${historyDays} days`}</Badge>}>

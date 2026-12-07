@@ -1230,11 +1230,24 @@ export function plainText(s: string | undefined) {
   });
 }
 
-// the hosts the hub recognises, offered when setting a host by hand (any other name can be typed)
-export const KNOWN_HOSTS = [...new Set([...PROVIDERS.map(([, name]) => name), "Pressable", "Combell", "Neostrada", "Savvii"])].sort((a, b) => a.localeCompare(b));
-
 export function cleanHostName(v: unknown) {
   return String(v ?? "").trim().replace(/\s+/g, " ").slice(0, 40);
+}
+
+// the hosts offered when setting a site's host by hand; Settings → Hosts adds and removes them
+export const HOSTS_KEY = "hosts";
+export const DEFAULT_HOSTS = ["Hostinger", "Verpex", "Pressable"];
+
+export async function getHosts(env: Env) {
+  const saved = await getSetting(env, HOSTS_KEY);
+  return saved ? (JSON.parse(saved) as string[]) : DEFAULT_HOSTS;
+}
+
+// case doesn't make a second host: "hostinger" is Hostinger
+export function addHost(list: string[], name: string) {
+  const n = cleanHostName(name);
+  if (!n || list.some((h) => h.toLowerCase() === n.toLowerCase())) return list;
+  return [...list, n].sort((a, b) => a.localeCompare(b));
 }
 
 // manual: the host set by hand on the site, which wins over the one recognised from the hostname

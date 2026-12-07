@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, PLAN_KEY, type BackupPlan } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -424,6 +424,17 @@ export async function saveRetention(form: FormData) {
 }
 
 // Settings → Activity history: days to keep results, or "forever"
+// Settings → Hosts: the list offered when setting a site's host. Removing one leaves sites that use it as they are.
+export async function saveHosts(form: FormData) {
+  await requireSuper();
+  const hosts = await getHosts(env());
+  const remove = form.get("remove");
+  const next = remove ? hosts.filter((h) => h !== String(remove)) : addHost(hosts, String(form.get("name") ?? ""));
+  if (!remove && next === hosts) redirect(`/settings?hostsError=${encodeURIComponent(cleanHostName(form.get("name")) ? "That host is already in the list." : "Type the host's name.")}#hosts`);
+  await putSetting(env(), HOSTS_KEY, JSON.stringify(next));
+  redirect("/settings#hosts");
+}
+
 export async function saveHistory(form: FormData) {
   await requireSuper();
   if (form.get("mode") === "forever") {

@@ -6,7 +6,7 @@ import { addSite, bulkCommand, bulkSetHost, currentUser, setPairing, updateAllCo
 import { AutoRefresh, BulkBar, SiteFilters, SubmitButton } from "./buttons";
 import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Running, Shell, Skeleton, type Tone } from "./ui";
 import { siteMatches } from "@/lib/search";
-import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText, KNOWN_HOSTS } from "@/lib/hub";
+import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText, getHosts } from "@/lib/hub";
 
 export default function Home({ searchParams }: PageProps<"/">) {
   return (
@@ -59,7 +59,7 @@ const toneLabel = { ok: "Healthy", warn: "Review", bad: "Action needed" } as con
 async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchParams"] }) {
   await connection();
   const env = getCloudflareContext().env as Env;
-  const [allSites, latest, backups, allOrgs, sp, me, pairUntil] = await Promise.all([getSites(env), latestReports(env), lastBackups(env), getOrgs(env), searchParams, currentUser(), pairingUntil(env)]);
+  const [allSites, latest, backups, allOrgs, sp, me, pairUntil, hostList] = await Promise.all([getSites(env), latestReports(env), lastBackups(env), getOrgs(env), searchParams, currentUser(), pairingUntil(env), getHosts(env)]);
   // restricted managers only ever get their own organizations' sites and tabs
   const sites = allSites.filter((s) => canSee(me, s));
   const restricted = isRestricted(me);
@@ -235,7 +235,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
           <h2 className="text-[15px] font-semibold tracking-tight">{restricted && !tabs ? orgs[0]?.name : !orgFilter ? "All sites" : orgFilter === "none" ? "Sites without an organization" : orgNames.get(orgFilter)}</h2>
           <BulkBar action={bulkCommand} org={orgFilter} total={rows.filter((x) => !x.unconnected).length}
             shown={filtered ? rows.filter((x) => !x.unconnected).map((x) => x.s.id) : undefined} filters={{ host: hostFilter, q }}
-            setHost={bulkSetHost} hostOptions={[...new Set([...KNOWN_HOSTS, ...allRows.flatMap((x) => x.server?.provider ?? [])])].sort((a, b) => a.localeCompare(b))} />
+            setHost={bulkSetHost} hostOptions={hostList} />
         </div>
 
         {/* table on wide screens */}

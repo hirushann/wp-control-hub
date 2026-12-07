@@ -7,7 +7,7 @@ import { Suspense } from "react";
 import { currentUser, deleteSite, manageUser, restoreBackup, runCommand, saveAllowedAdmins, setSiteHost, setSiteOrg, toggleSetting } from "@/app/actions";
 import { AutoRefresh, BackupDialog, SubmitButton, Switch } from "@/app/buttons";
 import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Shell, Skeleton } from "@/app/ui";
-import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures, KNOWN_HOSTS, siteServer } from "@/lib/hub";
+import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures, getHosts, siteServer } from "@/lib/hub";
 
 export default function SitePage({ params, searchParams }: PageProps<"/sites/[id]">) {
   return (
@@ -29,7 +29,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
   const env = getCloudflareContext().env as Env;
   const [site, me] = await Promise.all([getSite(env, id), currentUser()]);
   if (!site || !canSee(me, site)) notFound();
-  const [reports, backups, h, allOrgs] = await Promise.all([siteReports(env, id), siteBackups(env, id), headers(), getOrgs(env)]);
+  const [reports, backups, h, allOrgs, hosts] = await Promise.all([siteReports(env, id), siteBackups(env, id), headers(), getOrgs(env), getHosts(env)]);
   const restricted = isRestricted(me);
   // restricted managers pick only among their own organizations, and only when they have more than one
   const orgs = restricted ? allOrgs.filter((o) => me!.orgs.includes(o.id)) : allOrgs;
@@ -278,15 +278,16 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
                   <input type="hidden" name="id" value={site.id} />
                   <div className="flex gap-2">
                     <label htmlFor="site_host" className="sr-only">Hosting company</label>
-                    <input key={site.host ?? ""} id="site_host" name="host" list="site_host_options" defaultValue={site.host ?? ""} maxLength={40}
-                      placeholder={sv?.detected ?? "e.g. Pressable"} className={inputClass} />
-                    <datalist id="site_host_options">{KNOWN_HOSTS.map((h) => <option key={h} value={h} />)}</datalist>
+                    <select key={site.host ?? ""} id="site_host" name="host" defaultValue={site.host ?? ""} className={inputClass}>
+                      <option value="">Automatic{sv?.detected ? ` (${sv.detected})` : ""}</option>
+                      {[...new Set([...hosts, ...(site.host ? [site.host] : [])])].map((h) => <option key={h} value={h}>{h}</option>)}
+                    </select>
                     <SubmitButton>Save</SubmitButton>
                   </div>
                   <p className="text-xs text-zinc-500">
                     {sv?.hostname ? <>Server {sv.hostname}{sv.ip && ` (${sv.ip})`}. </> : "The server is shown after an update check with connector 0.13.1+. "}
                     {site.host ? (sv?.detected ? `Set by hand; recognised as ${sv.detected}. ` : "Set by hand. ") : sv?.detected ? `Recognised as ${sv.detected}. ` : ""}
-                    Leave empty to recognise the host from the server automatically.
+                    “Automatic” recognises the host from the server. Add hosts under Settings → Hosts.
                   </p>
                 </form>
               );
