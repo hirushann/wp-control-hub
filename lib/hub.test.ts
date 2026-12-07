@@ -1037,3 +1037,42 @@ test("connector database restore keeps the hub connection, activity log and job 
     execFileSync("rm", ["-rf", dir]);
   }
 });
+
+test("sending to many sites: one queue message per site, then at most 5 at once", async () => {
+  const { enqueueSends, inPool, runScheduled } = await import("./hub.ts");
+  // the pool: never more than the limit running, every item done once
+  let running = 0, peak = 0;
+  const done: number[] = [];
+  await inPool(Array.from({ length: 23 }, (_, i) => i), 5, async (i) => {
+    peak = Math.max(peak, ++running);
+    try {
+      await new Promise((r) => setTimeout(r, 2 + (i % 3)));
+      if (i === 7) throw new Error("one site failing doesn't stop the rest");
+      done.push(i);
+    } finally {
+      running--;
+    }
+  });
+  assert.equal(peak, 5);
+  assert.equal(done.length, 22);
+
+  // with a queue: messages in batches of at most 100, nothing sent from here
+  const batches: unknown[][] = [];
+  const queued = { SENDS: { sendBatch: async (b: unknown[]) => void batches.push(b) } } as unknown as Env;
+  await enqueueSends(queued, Array.from({ length: 230 }, (_, i) => ({ site: `s${i}`, steps: [{ cmd: "status", job: "Checking for updates" }] })));
+  assert.deepEqual(batches.map((b) => b.length), [100, 100, 30]);
+  assert.deepEqual(batches[0][0], { body: { site: "s0", steps: [{ cmd: "status", job: "Checking for updates" }] } });
+
+  // the schedule: one message per site with that tick's steps in order (check, backup, scan)
+  const sent: { site: string; steps: unknown[] }[] = [];
+  const env = {
+    SENDS: { sendBatch: async (b: { body: { site: string; steps: unknown[] } }[]) => void sent.push(...b.map((m) => m.body)) },
+    DB: { prepare: (sql: string) => ({
+      bind: () => ({ first: async () => (sql.includes("settings") ? null : null) }),
+      all: async () => ({ results: sql.includes("FROM sites") ? [{ id: "a" }, { id: "b" }] : [] }),
+    }) },
+  } as unknown as Env;
+  await runScheduled(env, Date.UTC(2026, 11, 6, 2, 0)); // 02:00 UTC: the default schedule's check + backup & update (no scan that day)
+  assert.deepEqual(sent.map((m) => m.site), ["a", "b"]);
+  assert.deepEqual(sent[0].steps, [{ cmd: "status", job: "Checking for updates" }, { backup: true, update: true }]);
+});

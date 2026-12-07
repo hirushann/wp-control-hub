@@ -1,6 +1,6 @@
 // relative imports only: worker.ts (cron) bundles this file outside Next
 import { FtpError, FtpsSession } from "./ftps.ts";
-export type Env = CloudflareEnv & { ADMIN_PASSWORD: string; GDRIVE_CLIENT_ID: string; GDRIVE_CLIENT_SECRET: string; GDRIVE_REFRESH_TOKEN: string; STORAGEBOX_URL: string; STORAGEBOX_USER: string; STORAGEBOX_PASSWORD: string; HUB_URL: string };
+export type Env = CloudflareEnv & { SENDS?: Queue<SendMessage>; ADMIN_PASSWORD: string; GDRIVE_CLIENT_ID: string; GDRIVE_CLIENT_SECRET: string; GDRIVE_REFRESH_TOKEN: string; STORAGEBOX_URL: string; STORAGEBOX_USER: string; STORAGEBOX_PASSWORD: string; HUB_URL: string };
 export type Site = { id: string; url: string; secret: string; allowed_admins: string; created_at: number; org_id: string | null };
 export type Org = { id: string; name: string; created_at: number; sites: number };
 export type Report = { id: number; site_id: string; type: string; ok: number; data: string; created_at: number };
@@ -704,15 +704,54 @@ export async function runScheduled(env: Env, at = Date.now()) {
     await pruneHistory(env, at).catch((e) => console.error("history", e));
   }
   if (!due.check && !due.backup && !due.scan) return;
-  const { results: sites } = await env.DB.prepare("SELECT * FROM sites").all<Site>();
-  // shortcut: one fetch per command per site; Workers paid plan allows 1000 subrequests (~300 sites), shard the loop beyond that
-  await Promise.allSettled(
-    sites.map(async (site) => {
-      if (due.check) await queue(env, site, "status", undefined, JOBS.status);
-      if (due.backup) await backup(env, site, s.backup === "update");
-      if (due.scan) await queue(env, site, "scan", undefined, JOBS.scan);
-    }),
-  );
+  const { results: sites } = await env.DB.prepare("SELECT id FROM sites").all<{ id: string }>();
+  const steps: Step[] = [
+    ...(due.check ? [{ cmd: "status", job: JOBS.status }] : []),
+    ...(due.backup ? [{ backup: true as const, update: s.backup === "update" }] : []),
+    ...(due.scan ? [{ cmd: "scan", job: JOBS.scan }] : []),
+  ];
+  await enqueueSends(env, sites.map((site) => ({ site: site.id, steps })));
+}
+
+/* ---------- Sending to many sites ----------
+   A Worker invocation has at most 6 connections open at once; the rest wait in line with their timeout already running,
+   and a dashboard button's background work is cut off ~30 s after the page answers. Sending to 72 sites at once, half
+   "timed out" without ever being sent. So bulk sends and the schedule put one message per site on a Cloudflare Queue
+   (wrangler.jsonc "queues"); worker.ts takes them 5 at a time, each batch in its own invocation with its own time limit. */
+export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number } | { backup: true; update: boolean };
+export type SendMessage = { site: string; steps: Step[] };
+export const SEND_BATCH = 5; // under the 6-connection limit; also wrangler.jsonc max_batch_size
+
+// runs fn over items with at most `limit` running at once
+export async function inPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<unknown>) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await fn(item).catch((e) => console.error("send", e));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+// one site's steps, in order (a site's status check before its backup, as before)
+export async function runSend(env: Env, m: SendMessage) {
+  const site = await getSite(env, m.site);
+  if (!site) return; // removed since it was queued
+  for (const step of m.steps) {
+    if ("backup" in step) await backup(env, site, step.update);
+    else await queue(env, site, step.cmd, step.args, step.job, step.kind, step.timeout);
+  }
+}
+
+// hands the sends to the queue; without one (next dev, tests) sends them here, 5 at a time
+export async function enqueueSends(env: Env, messages: SendMessage[]) {
+  if (!messages.length) return;
+  if (env.SENDS) {
+    for (let i = 0; i < messages.length; i += 100) await env.SENDS.sendBatch(messages.slice(i, i + 100).map((body) => ({ body })));
+    return;
+  }
+  await inPool(messages, SEND_BATCH, (m) => runSend(env, m));
 }
 
 /* ---------- Retention: which backups to delete from the storage ----------

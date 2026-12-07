@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
+import { backup, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -284,9 +284,8 @@ export async function manageUser(form: FormData) {
   refresh();
 }
 
-// sites on 0.3.0+ that report an older connector; older plugins can't self-update
-// Bulk sends keep going after the response: before, a dashboard reload mid-request cut them off and some sites never got the command.
-const inBackground = (jobs: Promise<unknown>[]) => getCloudflareContext().ctx.waitUntil(Promise.allSettled(jobs));
+// sites on 0.3.0+ that report an older connector; older plugins can't self-update.
+// Bulk sends go on the send queue (see enqueueSends): the page answers at once and every site is reached.
 
 export async function updateAllConnectors() {
   const [sites, latest, me] = await Promise.all([getSites(env()), latestReports(env()), currentUser()]);
@@ -294,7 +293,7 @@ export async function updateAllConnectors() {
     const v = connectorVersion(latest.get(`${s.id}:status`));
     return v && v !== PLUGIN_VERSION;
   });
-  inBackground(targets.map((s) => updateConnector(env(), s)));
+  await enqueueSends(env(), targets.map((s) => ({ site: s.id, steps: [{ cmd: "connector", job: "Connector update", timeout: 60_000 }] })));
   redirect(`/?bulk=connector&n=${targets.length}`);
 }
 
@@ -308,7 +307,7 @@ export async function bulkCommand(form: FormData) {
   const targets = sites.filter((s) => canSee(me, s) && !notConnected(latest.get(`${s.id}:status`)) && (picked.size
     ? picked.has(s.id)
     : !org || (org === "none" ? !s.org_id : s.org_id === org)));
-  inBackground(targets.map((s) => queue(env(), s, cmd, undefined, JOBS[cmd])));
+  await enqueueSends(env(), targets.map((s) => ({ site: s.id, steps: [{ cmd, job: JOBS[cmd] }] })));
   redirect(`/?bulk=${cmd}&n=${targets.length}${org ? `&org=${encodeURIComponent(org)}` : ""}`);
 }
 

@@ -20,7 +20,7 @@ Both directions use HMAC-SHA256 with a per-site secret and a 5-minute timestamp 
 
 1. `npm install`
 2. `npx wrangler d1 create wp-control-hub` and put the `database_id` in `wrangler.jsonc`
-3. `npm run db:init`
+3. `npm run db:init`, then `npx wrangler queues create wp-control-hub-sends` (bulk sends and the schedule go through this queue, 5 sites at a time, so every site is reached; see `enqueueSends` in `lib/hub.ts`)
 4. Backups: enable WebDAV on the Storage Box (Hetzner Robot → Storage Box → Settings), then sign in to the hub as a super admin and enter its address, username and password under **Settings → Backup storage**; “Connect & save” tests the login and only saves one that works. (Older setup: `STORAGEBOX_URL`/`STORAGEBOX_USER` in `wrangler.jsonc` plus the `STORAGEBOX_PASSWORD` secret still work while nothing is saved on the Settings page.) Google Drive (only to restore backups made before the switch): in Google Cloud Console enable the Drive API, create an OAuth client (type *Web application*, redirect URI `https://developers.google.com/oauthplayground`). Set the consent screen to *Internal* (Workspace) or *In production* — in *Testing* the refresh token expires after 7 days. In the [OAuth Playground](https://developers.google.com/oauthplayground) tick “Use your own OAuth credentials”, authorize scope `https://www.googleapis.com/auth/drive`, exchange for tokens and copy the refresh token. Put the backup folder's id in `GDRIVE_FOLDER_ID` in `wrangler.jsonc`.
 5. Secrets (dashboard → Workers → wp-control-hub → Settings → Variables and Secrets, type *Secret*): `ADMIN_PASSWORD`, and for old Drive backups `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`
 6. `npm run deploy`
