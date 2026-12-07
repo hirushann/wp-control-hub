@@ -7,7 +7,7 @@ export type Report = { id: number; site_id: string; type: string; ok: number; da
 
 export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings"];
 // connector plugin version this hub serves at /wp-control-hub.zip; must match the plugin header (checked in hub.test.ts)
-export const PLUGIN_VERSION = "0.12.0";
+export const PLUGIN_VERSION = "0.13.0";
 export type BackupScope = "both" | "db" | "files";
 const enc = new TextEncoder();
 
@@ -108,7 +108,8 @@ export async function insertReport(env: Env, siteId: string, type: string, ok: b
 }
 
 // Fire a job at the plugin. The plugin answers 202 and reports back to /api/report when done.
-export async function sendCommand(env: Env, site: Site, cmd: string, args: Record<string, unknown> = {}, timeout = 20_000) {
+// fail: record a failure to send as this report type, with this in front (default: the command's own type)
+export async function sendCommand(env: Env, site: Site, cmd: string, args: Record<string, unknown> = {}, timeout = 20_000, fail?: { type: string; prefix: string }) {
   const body = JSON.stringify({ cmd, args });
   const ts = String(Math.floor(Date.now() / 1000));
   try {
@@ -122,19 +123,34 @@ export async function sendCommand(env: Env, site: Site, cmd: string, args: Recor
     });
     const text = await res.text();
     if (!res.ok) {
-      await insertReport(env, site.id, cmd, false, { error: describeFailure(res.status, text) });
+      await failed(describeFailure(res.status, text));
       return false;
     }
     // HTTP 200 alone isn't enough: bot protection and caches answer 200 with their own page, and the job never starts
     if (!commandAccepted(text)) {
-      await insertReport(env, site.id, cmd, false, { error: describeIntercepted(text) });
+      await failed(describeIntercepted(text));
       return false;
     }
     return true;
   } catch (e) {
-    await insertReport(env, site.id, cmd, false, { error: `Site unreachable: ${e instanceof Error ? e.message : e}` });
+    await failed(`Site unreachable: ${e instanceof Error ? e.message : e}`);
     return false;
   }
+  async function failed(error: string) {
+    await insertReport(env, site.id, fail?.type ?? cmd, false, { error: `${fail?.prefix ?? ""}${error}` });
+  }
+}
+
+/* Backups, updates and restores run on the site in steps of under a minute (some hosts stop any request after two).
+   At the end of each step the site reports "continue" and the hub sends the command that starts the next one, through
+   the send queue so the site's report gets its answer at once. A step that can't be started ends the job here; the
+   site's hourly watchdog also retries it. */
+export const STEP_KINDS = ["backup", "update", "restore"];
+
+export async function continueJob(env: Env, site: Site, d: { job?: unknown; step?: unknown; kind?: unknown }) {
+  if (typeof d.job !== "string" || !Number.isInteger(d.step)) return;
+  const kind = STEP_KINDS.includes(String(d.kind)) ? String(d.kind) : "backup";
+  await enqueueSends(env, [{ site: site.id, steps: [{ cmd: "continue", args: { job: d.job, step: d.step }, job: "", kind, quiet: true }] }]);
 }
 
 /* ---------- Pairing: sites fetch their own key while a super admin has pairing open ----------
@@ -209,7 +225,8 @@ export const HUB_USER_AGENT = "WP-Control-Hub/1.0 (+connector)";
 export function commandAccepted(body: string) {
   try {
     const j = JSON.parse(body);
-    return !!j && typeof j === "object" && (typeof j.running === "string" || typeof j.queued === "string");
+    // ignored: the same signed request arrived twice and the first one is already running (connector 0.13+)
+    return !!j && typeof j === "object" && (typeof j.running === "string" || typeof j.queued === "string" || typeof j.ignored === "string");
   } catch {
     return false;
   }
@@ -421,15 +438,19 @@ export const connectorVersion = (status?: Report) => (status?.ok ? (JSON.parse(s
 
 // key = Drive file id; only ids this site reported as its own backups
 // the backup this site reported under this key, or null: sites can only restore their own backups
+export type Volume = { first: number; last: number; size: number };
+
 export async function siteBackup(env: Env, siteId: string, key: string) {
   const row = await env.DB.prepare("SELECT data FROM reports WHERE site_id = ? AND type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') = ?")
     .bind(siteId, key).first<{ data: string }>();
-  return row ? (JSON.parse(row.data) as { key: string; size: number; parts?: number }) : null;
+  return row ? (JSON.parse(row.data) as { key: string; size: number; parts?: number; volumes?: Volume[] }) : null;
 }
 
 /* ---------- Backup storage: Hetzner Storage Box over WebDAV or FTPS ----------
    Its password stays in the hub; a site gets a one-time ticket for one backup name and sends the zip here in pieces
-   (Cloudflare caps a request at 100 MB). Pieces live at wpch/<site id>/<name>.p001, .p002, … and restores stream them back joined.
+   (Cloudflare caps a request at 100 MB). Pieces live at wpch/<site id>/<name>.p001, .p002, … Since connector 0.13 a backup
+   is a series of volumes (small zips, each its own run of pieces; "volumes" in the backup report) and a restore asks for
+   one volume at a time; older backups are one zip, streamed back whole.
    Backups made before the switch (key = a Google Drive file id) still restore from Drive. */
 const TICKET_TTL = 12 * 3600; // zipping a big site plus uploading can take hours
 
@@ -541,19 +562,19 @@ export async function storePart(env: Env, siteId: string, name: string, part: nu
   if (!res.ok) throw new Error(`Backup storage refused piece ${part}: HTTP ${res.status}`);
 }
 
-// the backup's pieces joined back into one zip stream
-export function readBackup(s: Storage, siteId: string, name: string, parts: number) {
+// pieces first…last of a backup joined into one stream (a volume, or a whole backup from before volumes)
+export function readBackup(s: Storage, siteId: string, name: string, first: number, last: number) {
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   (async () => {
     if (storageProtocol(s) === "ftps") {
       const ftp = await FtpsSession.open(ftpsLogin(s));
       try {
-        for (let i = 1; i <= parts; i++) await ftp.download(backupPart(siteId, name, i), writable);
+        for (let i = first; i <= last; i++) await ftp.download(backupPart(siteId, name, i), writable);
       } finally {
         await ftp.close();
       }
     } else {
-      for (let i = 1; i <= parts; i++) {
+      for (let i = first; i <= last; i++) {
         const res = await fetch(sbUrl(s, backupPart(siteId, name, i)), { headers: sbAuth(s) });
         if (!res.ok || !res.body) throw new Error(`Backup storage: piece ${i} HTTP ${res.status}`);
         await res.body.pipeTo(writable, { preventClose: true });
@@ -564,8 +585,9 @@ export function readBackup(s: Storage, siteId: string, name: string, parts: numb
   return readable;
 }
 
-// Site → hub during a restore (GET /api/backup?file=<key>, signed like /api/report with the key as the body): the site's
-// own backup zip, from the Storage Box ("sb:<name>") or Google Drive (older backups). worker.ts answers this before Next:
+// Site → hub during a restore (GET /api/backup?file=<key>[&vol=<n>], signed like /api/report with the key as the body):
+// the site's own backup, from the Storage Box ("sb:<name>"; one volume, or the whole zip of an older backup) or Google
+// Drive (older still). worker.ts answers this before Next:
 // Next/OpenNext read a streamed body faster than the site downloads it and the worker ran out of memory (128 MB) a third
 // of the way into a 511 MB backup, ending the download early as if it were complete.
 export async function backupDownload(env: Env, req: Request) {
@@ -579,10 +601,19 @@ export async function backupDownload(env: Env, req: Request) {
   if (file.startsWith("sb:")) {
     const storage = await storageConfig(env);
     if (!storage) return new Response("Backup storage isn't set up (Settings → Backup storage)", { status: 503 });
-    let body = readBackup(storage, site.id, file.slice(3), backup.parts ?? 1);
+    const vol = new URL(req.url).searchParams.get("vol");
+    let range = { first: 1, last: backup.parts ?? 1, size: backup.size };
+    if (vol !== null) {
+      const v = backup.volumes?.[Number(vol)];
+      if (!v || !/^\d+$/.test(vol)) return new Response("No such volume", { status: 404 });
+      range = v;
+    } else if (backup.volumes && backup.volumes.length > 1) {
+      return new Response("This backup is in volumes: update the connector to restore it", { status: 409 });
+    }
+    let body = readBackup(storage, site.id, file.slice(3), range.first, range.last);
     // a real Content-Length, so a download cut short is an error on the site instead of a broken zip
-    if (typeof FixedLengthStream !== "undefined" && backup.size > 0) {
-      const fixed = new FixedLengthStream(backup.size);
+    if (typeof FixedLengthStream !== "undefined" && range.size > 0) {
+      const fixed = new FixedLengthStream(range.size);
       body.pipeTo(fixed.writable).catch(() => {});
       body = fixed.readable;
     }
@@ -599,8 +630,9 @@ export async function backupDownload(env: Env, req: Request) {
 }
 
 export async function restore(env: Env, site: Site, key: string) {
-  if (!(await siteBackup(env, site.id, key))) throw new Error("Backup does not belong to this site");
-  return queue(env, site, "restore", { key }, "Restore");
+  const backup = await siteBackup(env, site.id, key);
+  if (!backup) throw new Error("Backup does not belong to this site");
+  return queue(env, site, "restore", { key, ...(backup.volumes && { volumes: backup.volumes.length }) }, "Restore");
 }
 
 // Settings → Control Hub on the site asks for these (signed like /api/report): its backup list, a backup now, a restore.
@@ -718,7 +750,8 @@ export async function runScheduled(env: Env, at = Date.now()) {
    and a dashboard button's background work is cut off ~30 s after the page answers. Sending to 72 sites at once, half
    "timed out" without ever being sent. So bulk sends and the schedule put one message per site on a Cloudflare Queue
    (wrangler.jsonc "queues"); worker.ts takes them 5 at a time, each batch in its own invocation with its own time limit. */
-export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number } | { backup: true; update: boolean };
+// quiet: no "started" marker (the next step of a job that is already showing as running)
+export type Step = { cmd: string; args?: Record<string, unknown>; job: string; kind?: string; timeout?: number; quiet?: boolean } | { backup: true; update: boolean };
 export type SendMessage = { site: string; steps: Step[] };
 export const SEND_BATCH = 5; // under the 6-connection limit; also wrangler.jsonc max_batch_size
 
@@ -740,6 +773,7 @@ export async function runSend(env: Env, m: SendMessage) {
   if (!site) return; // removed since it was queued
   for (const step of m.steps) {
     if ("backup" in step) await backup(env, site, step.update);
+    else if (step.quiet) await sendCommand(env, site, step.cmd, step.args, step.timeout, { type: step.kind ?? step.cmd, prefix: "Couldn't start the next step: " });
     else await queue(env, site, step.cmd, step.args, step.job, step.kind, step.timeout);
   }
 }

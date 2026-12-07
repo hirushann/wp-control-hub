@@ -1,7 +1,9 @@
 // node --test lib/hub.test.ts
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { adminIssues, backup, PLUGIN_VERSION, checkPassword, createSession, type Env, hashPassword, passwordOk, sessionUser, sign, verify, type Report, type Site } from "./hub.ts";
 
@@ -275,21 +277,37 @@ test("connector runs hub jobs after answering, falling back to WP-cron only when
     function wp_schedule_single_event($t, $hook, $args) { $GLOBALS['LOG'][] = 'cron:' . $args[0]; }
     function spawn_cron() {}
     function wpch_run_job($cmd, $args) { $GLOBALS['LOG'][] = 'run:' . $cmd . ':' . json_encode($args); }
-    function wpch_log(...$a) {}
+    function wpch_log($dir, $what, ...$a) { $GLOBALS['LOG'][] = "log:$what"; }
     function wpch_log_request(...$a) { return ''; }
+    $OPT = ['wpch_seen' => ['old-sig' => time() - 3600]];
+    function wpch_option($n) { return $GLOBALS['OPT'][$n] ?? false; }
+    function wpch_put_option($n, $v) { $GLOBALS['OPT'][$n] = $v; }
     class WP_Error { function __construct(...$a) {} }
     class WP_REST_Response { public $data, $status; function __construct($d, $s) { $this->data = $d; $this->status = $s; } }
-    class WP_REST_Request { function __construct(public $b) {} function get_body() { return $this->b; } }
+    class WP_REST_Request { function __construct(public $b, public $sig) {} function get_body() { return $this->b; } function get_header($h) { return $h === 'x-wpch-sig' ? $this->sig : ''; } }
     $src = file_get_contents($argv[1]);
     foreach (['wpch_command', 'wpch_can_finish_request', 'wpch_finish_request'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval($m[0]); }
-    $res = wpch_command(new WP_REST_Request(json_encode(['cmd' => 'status', 'args' => ['x' => 1]])));
+    $res = wpch_command(new WP_REST_Request(json_encode(['cmd' => 'status', 'args' => ['x' => 1]]), 'sig1'));
     ob_start(); ob_start(); echo ''; // WordPress / a cache plugin buffering the reply
     if (isset($SHUTDOWN)) ($SHUTDOWN)();
-    echo json_encode(['status' => $res->status, 'data' => $res->data, 'log' => $LOG]);`;
+    while (ob_get_level()) ob_end_clean();
+    $first = $LOG; $LOG = []; $SHUTDOWN = null;
+    // the same signed request again (Hostinger re-sends long ones): ignored; a job's next step: run, not logged
+    $again = wpch_command(new WP_REST_Request(json_encode(['cmd' => 'status', 'args' => ['x' => 1]]), 'sig1'));
+    $cont = wpch_command(new WP_REST_Request(json_encode(['cmd' => 'continue', 'args' => ['job' => 'j', 'step' => 2]]), 'sig2'));
+    if (isset($SHUTDOWN)) ($SHUTDOWN)();
+    while (ob_get_level()) ob_end_clean();
+    echo json_encode(['status' => $res->status, 'data' => $res->data, 'log' => $first, 'again' => [$again->status, $again->data], 'cont' => [$cont->status, $cont->data], 'log2' => $LOG, 'seen' => array_keys($OPT['wpch_seen'])]);`;
   const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
   const run = (c: boolean) => JSON.parse(execFileSync("php", ["-r", harness(c), plugin]).toString());
-  assert.deepEqual(run(true), { status: 202, data: { running: "status" }, log: ["add_action:shutdown", "finish, buffers left: 0", 'run:status:{"x":1}'] }, "answer first, then run in-process");
-  assert.deepEqual(run(false), { status: 202, data: { queued: "status" }, log: ["cron:status"] }, "no early finish: queue on WP-cron");
+  const fast = run(true);
+  assert.deepEqual([fast.status, fast.data, fast.log], [202, { running: "status" }, ["log:status", "add_action:shutdown", "finish, buffers left: 0", 'run:status:{"x":1}']], "answer first, then run in-process");
+  assert.deepEqual(fast.again, [200, { ignored: "status" }], "a repeated request is ignored");
+  assert.deepEqual(fast.cont, [202, { running: "continue" }]);
+  assert.deepEqual(fast.log2, ["add_action:shutdown", "finish, buffers left: 0", 'run:continue:{"job":"j","step":2}'], "steps run without a log line each");
+  assert.deepEqual(fast.seen, ["sig1", "sig2"], "signatures older than 15 minutes are forgotten");
+  const slow = run(false);
+  assert.deepEqual([slow.status, slow.data, slow.log], [202, { queued: "status" }, ["log:status", "cron:status"]], "no early finish: queue on WP-cron");
 });
 
 test("backup upload tickets: only this site, this backup name, until they expire", async () => {
@@ -305,47 +323,33 @@ test("backup upload tickets: only this site, this backup name, until they expire
   assert.equal(backupPart("s1", "a.zip", 7), "wpch/s1/a.zip.p007");
 });
 
-test("connector uploads a backup in pieces and cleans up leftover temp files", () => {
-  // real wpch_store against a tiny PHP server that fails the first try of piece 2, then checks the pieces add up
+// (uploading in pieces, with retries, is covered by the "connector steps" test)
+test("connector cleans up leftover temp files, never the running job's", () => {
   const dir = execFileSync("mktemp", ["-d"]).toString().trim();
-  const server = `<?php
-    $q = $_GET; $n = (int) $q['part']; $f = "${dir}/try" . $n;
-    if ($n === 2 && !file_exists($f)) { touch($f); http_response_code(502); return; }
-    file_put_contents("${dir}/p" . $n, file_get_contents('php://input'));
-    http_response_code(201);`;
-  writeFileSync(`${dir}/server.php`, server);
-  const port = 8900 + Math.floor(Math.random() * 90);
-  const srv = spawn("php", ["-S", `127.0.0.1:${port}`, `${dir}/server.php`], { stdio: "ignore" });
   try {
-    execFileSync("sleep", ["0.5"]);
     const harness = `
-      const MB_IN_BYTES = 1048576, HOUR_IN_SECONDS = 3600; define('WPCH_DIR', '${dir}/tmp'); mkdir(WPCH_DIR);
-      function wpch_conn() { return ['id' => 'site1']; }
-      function add_query_arg($a, $u) { return $u . '?' . http_build_query($a); }
-      function sleep_($s) {}
-      function wpch_progress(...$a) {}
+      const HOUR_IN_SECONDS = 3600; define('WPCH_DIR', '${dir}/tmp'); mkdir(WPCH_DIR);
+      $JOB = null;
+      function wpch_job() { return $GLOBALS['JOB']; }
       $src = file_get_contents($argv[1]);
-      foreach (['wpch_store', 'wpch_tmp_files', 'wpch_clean_tmp'] as $fn) { preg_match('/^function ' . $fn . '\\\\(.*?^}$/sm', $src, $m); eval(str_replace('sleep(5 * $try)', 'sleep_(0)', $m[0])); }
-      $zip = WPCH_DIR . '/b.zip'; file_put_contents($zip, str_repeat('abcdefghij', 25)); // 250 bytes
-      $r = wpch_store($zip, ['url' => 'http://127.0.0.1:${port}/', 'name' => 'x.zip', 'exp' => '1', 'tok' => 't'], 100);
-      $joined = ''; for ($i = 1; $i <= $r['parts']; $i++) $joined .= file_get_contents('${dir}/p' . $i);
-      file_put_contents(WPCH_DIR . '/old.sql', 'x'); touch(WPCH_DIR . '/old.sql', time() - 4 * 3600);
-      file_put_contents(WPCH_DIR . '/new.zip', 'y'); file_put_contents(WPCH_DIR . '/.htaccess', 'z'); touch(WPCH_DIR . '/.htaccess', time() - 9 * 3600);
-      file_put_contents(WPCH_DIR . '/old.zip.Ab12cd', 'half'); touch(WPCH_DIR . '/old.zip.Ab12cd', time() - 4 * 3600); // libzip's temp file of a zip cut off while closing
-      file_put_contents(WPCH_DIR . '/index.php', '<?php'); touch(WPCH_DIR . '/index.php', time() - 9 * 3600);
-      unlink($zip);
+      foreach (['wpch_tmp_files', 'wpch_clean_tmp'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval($m[0]); }
+      $put = function ($name, $age) { file_put_contents(WPCH_DIR . "/$name", 'x'); touch(WPCH_DIR . "/$name", time() - $age); };
+      $put('old.sql', 4 * 3600); $put('new.zip', 0); $put('.htaccess', 9 * 3600); $put('index.php', 9 * 3600);
+      $put('old.zip.Ab12cd', 4 * 3600); // libzip's temp file of a zip cut off while closing
+      $put('job-abc-files.txt', 9 * 3600); $put('job-abc-vol.zip', 9 * 3600); $put('job-old-vol.zip', 9 * 3600);
+      $JOB = ['id' => 'abc'];
       $freed = wpch_clean_tmp(3 * HOUR_IN_SECONDS);
-      echo json_encode(['r' => $r, 'same' => $joined === str_repeat('abcdefghij', 25), 'freed' => $freed, 'left' => array_map('basename', glob(WPCH_DIR . '/{*,.htaccess}', GLOB_BRACE)), 'all' => wpch_clean_tmp(0), 'after' => array_map('basename', glob(WPCH_DIR . '/{*,.htaccess}', GLOB_BRACE))]);`;
+      $left = array_map('basename', glob(WPCH_DIR . '/{*,.htaccess}', GLOB_BRACE));
+      $JOB = null;
+      echo json_encode(['freed' => $freed, 'left' => $left, 'all' => wpch_clean_tmp(0), 'after' => array_map('basename', glob(WPCH_DIR . '/{*,.htaccess}', GLOB_BRACE))]);`;
     const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
     const out = JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString());
-    assert.deepEqual(out.r, { key: "sb:x.zip", parts: 3 });
-    assert.ok(out.same, "pieces join back into the original file (piece 2 retried)");
-    assert.equal(out.freed, 5, "only the 4-hour-old leftovers go, half-written zips too");
-    assert.deepEqual(out.left.sort(), [".htaccess", "index.php", "new.zip"]);
-    assert.equal(out.all, 1, "with no job running, every temp file goes");
+    assert.equal(out.freed, 3, "only old leftovers go, half-written zips and a dead job's files too");
+    assert.deepEqual(out.left.sort(), [".htaccess", "index.php", "job-abc-files.txt", "job-abc-vol.zip", "new.zip"], "the running job's files stay, however old");
+    assert.equal(out.all, 3, "with no job running, every temp file goes");
     assert.deepEqual(out.after.sort(), [".htaccess", "index.php"], "the files that close the folder to the web stay");
   } finally {
-    srv.kill();
+    execFileSync("rm", ["-rf", dir]);
   }
 });
 
@@ -468,12 +472,12 @@ s = FTPServer(("127.0.0.1", 0), h); print(s.address[1], flush=True); s.serve_for
     await storePart(env, "s1", "a.com_x.zip", 2, new Blob([piece2]).stream(), null);
     assert.deepEqual(new Uint8Array(read(join(dir, "root/wpch/s1/a.com_x.zip.p002"))), piece2);
 
-    const joined = new Uint8Array(await new Response(readBackup(storage, "s1", "a.com_x.zip", 2)).arrayBuffer());
+    const joined = new Uint8Array(await new Response(readBackup(storage, "s1", "a.com_x.zip", 1, 2)).arrayBuffer());
     assert.equal(joined.length, piece1.length + piece2.length);
     assert.deepEqual(joined.slice(0, piece1.length), piece1);
     assert.deepEqual(joined.slice(piece1.length), piece2);
 
-    await assert.rejects(new Response(readBackup(storage, "s1", "missing.zip", 1)).arrayBuffer(), "missing piece fails the stream");
+    await assert.rejects(new Response(readBackup(storage, "s1", "missing.zip", 1, 1)).arrayBuffer(), "missing piece fails the stream");
   } finally {
     useConnect(undefined);
     server.kill();
@@ -531,6 +535,7 @@ test("a 200 that isn't the connector's answer (bot challenge, cache page) counts
   const { commandAccepted, describeIntercepted } = await import("./hub.ts");
   assert.ok(commandAccepted('{"running":"status"}'));
   assert.ok(commandAccepted('{"queued":"backup"}'));
+  assert.ok(commandAccepted('{"ignored":"continue"}'), "a repeat of a request already running");
   const challenge = '<!DOCTYPE html><html><head><script nonce="x">(function(){setTimeout(function(){window.location.reload();},5000);}())</script></head><body>Please waitâ€¦</body></html>';
   assert.ok(!commandAccepted(challenge));
   assert.ok(!commandAccepted('{"code":"rest_no_route"}'));
@@ -613,6 +618,7 @@ test("connector: back up now, restore and clear the activity log from Settings â
     function update_option($n, $v, $a = null) { $GLOBALS['OPT'][$n] = $v; }
     function delete_option($n) { unset($GLOBALS['OPT'][$n]); }
     function wpch_flush_option_cache($n) {}
+    function wpch_job() { return $GLOBALS['OPT']['wpch_job'] ?? null; }
     function wpch_conn() { return ['hub' => 'https://hub.example', 'id' => 's1', 'secret' => 'k']; }
     function wpch_sign($s, $ts, $b) { return hash_hmac('sha256', "$ts.$b", $s); }
     function wp_json_encode($v) { return json_encode($v); }
@@ -640,7 +646,7 @@ test("connector: back up now, restore and clear the activity log from Settings â
     function wp_date($f, $t) { return '2025-12-03 22:13'; }
     $src = file_get_contents($argv[1]);
     foreach (['WPCH_LOG_NAMES', 'WPCH_SCOPES'] as $c) { preg_match('/^const ' . $c . ' = .*?\\];$/sm', $src, $m); eval($m[0]); }
-    define('WPCH_LOG_MAX', 200); define('HOUR_IN_SECONDS', 3600);
+    define('WPCH_LOG_MAX', 200); define('HOUR_IN_SECONDS', 3600); define('MINUTE_IN_SECONDS', 60);
     define('WPCH_DIR', sys_get_temp_dir() . '/wpch-test-' . getmypid()); @mkdir(WPCH_DIR); file_put_contents(WPCH_DIR . '/index.php', '<?php');
     foreach (['wpch_tmp_files', 'wpch_clean_tmp', 'wpch_job_running', 'wpch_log', 'wpch_tab_url', 'wpch_hub_call', 'wpch_handle_action', 'wpch_notice', 'wpch_backups_section', 'wpch_log_table'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval(str_replace("\texit;", "\treturn; // test", $m[0])); }
     $out = [];
@@ -968,73 +974,215 @@ test("Storage Box space: free from FTPS AVBL or WebDAV quota, used from the pick
   }
 });
 
-test("connector restore: safety copy first, site checked afterwards, put back if the restore broke it", () => {
-  const dir = execFileSync("mktemp", ["-d"]).toString().trim();
-  const harness = (health: string, opts = "") => `
-    define('DIR', '${dir}'); define('WPCH_OPT', 'wpch_connection'); const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock'];
-    $R = []; $HEALTH = ${health}; $N = 0; ${opts}
-    function wpch_tmp($ext) { return DIR . '/t' . (++$GLOBALS['N']) . ".$ext"; }
-    function wpch_conn() { return ['hub' => 'https://hub', 'id' => 's1', 'secret' => 'k']; }
-    function wpch_sign($s, $t, $b) { return 'sig'; }
-    function is_wp_error($r) { return false; }
-    function wp_remote_retrieve_response_code($r) { return 200; }
-    function wp_remote_get($url, $a) { $z = new ZipArchive(); $z->open($a['filename'], ZipArchive::CREATE); $z->addFromString('wpch-db.sql', 'x'); $z->addFromString('index.php', 'x'); $z->close(); return []; }
-    function wpch_phase($a, $b) {}
-    function wpch_progress($t, $p) {}
-    function wpch_health_problem() { return array_shift($GLOBALS['HEALTH']); }
-    function wpch_make_backup($scope) { if (!empty($GLOBALS['NOSPACE'])) throw new Exception('disk full'); $GLOBALS['R'][] = "safety:$scope"; $f = wpch_tmp('zip'); file_put_contents($f, 'safety'); return $f; }
-    function wpch_restore_zip($f) { $what = file_get_contents($f) === 'safety' ? 'safety' : 'backup'; $GLOBALS['R'][] = "restore:$what"; if ($what === 'backup' && !empty($GLOBALS['BADZIP'])) throw new Exception('Extracting files failed'); }
-    function wpch_report($t, $ok, $d) { $GLOBALS['R'][] = ['ok' => $ok] + $d; }
-    $src = file_get_contents($argv[1]);
-    foreach (['wpch_restore', 'wpch_zip_scope'] as $fn) { preg_match('/^function ' . $fn . '\\\\(.*?^}$/sm', $src, $m); eval($m[0]); }
-    try { wpch_restore(['key' => 'sb:b.zip']); } catch (Throwable $e) { $R[] = 'error: ' . $e->getMessage(); }
-    $R[] = count(glob(DIR . '/*')) . ' temp files left';
-    echo json_encode($R);`;
-  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
-  const run = (health: (string | null)[], opts = "") => JSON.parse(execFileSync("php", ["-r", harness(JSON.stringify(health).replace(/^\[/, "[").replace(/"/g, "'"), opts), plugin]).toString());
+/* The connector's step engine against a real MySQL (a throwaway server in a temp folder; skipped without mysqld).
+   wp-plugin/tests/steps/ has a minimal WordPress (boot.php), a fake hub that stores pieces and serves volumes, test data
+   with awkward rows and files, and a snapshot of the site. Each step runs in its own PHP process, as on a site, and
+   the next starts when it reports "continue", as the hub does; steps are 0.3 s so every job takes several. */
+test("connector steps: back up, restore, undo a restore that broke the site, roll back an update; through crashes", async (t) => {
+  const has = (cmd: string) => { try { execFileSync("which", [cmd]); return true; } catch { return false; } };
+  if (!has("mysqld") || !has("mysql")) return t.skip("no mysqld here");
+  const H = new URL("../wp-plugin/tests/steps/", import.meta.url).pathname;
+  const W = mkdtempSync(join(tmpdir(), "wpch-steps-"));
+  const sock = `${W}/mysql.sock`;
+  const sh = (cmd: string, args: string[], env: Record<string, string> = {}) => execFileSync(cmd, args, { encoding: "utf8", env: { ...process.env, WORK: W, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  const sql = (q: string) => sh("mysql", [`--socket=${sock}`, "-uroot", "-N", "wp", "-e", q]).trim();
+  sh("mysqld", ["--initialize-insecure", `--datadir=${W}/data`, `--log-error=${W}/init.log`]);
+  const db = spawn("mysqld", [`--datadir=${W}/data`, `--socket=${sock}`, "--skip-networking", "--mysqlx=OFF", `--pid-file=${W}/mysql.pid`, `--log-error=${W}/mysqld.log`], { stdio: "ignore" });
+  const port = 18900 + (process.pid % 500);
+  const hub = spawn("php", ["-S", `127.0.0.1:${port}`, `${H}hub.php`], { stdio: "ignore", env: { ...process.env, WORK: W, FAILFIRST: "1" } });
   try {
-    assert.deepEqual(run([null, null]), ["safety:both", "restore:backup", { ok: true, key: "sb:b.zip", checked: true, was_broken: false }, "0 temp files left"]);
-    const broke = run([null, "https://x/ returned HTTP 500"]);
-    assert.deepEqual(broke.slice(0, 3), ["safety:both", "restore:backup", "restore:safety"], "restored site broken: the safety copy goes back");
-    assert.equal(broke[3].ok, false);
-    assert.equal(broke[3].rolled_back, true);
-    assert.match(broke[3].error, /didn't work \(https:\/\/x\/ returned HTTP 500\), so it was put back/);
-    assert.equal(broke[4], "0 temp files left");
-    assert.deepEqual(run(["https://x/ shows a critical error", null]), ["restore:backup", { ok: true, key: "sb:b.zip", checked: true, was_broken: true }, "0 temp files left"], "already broken: no safety copy, fixed by the restore");
-    const still = run(["https://x/ shows a critical error", "https://x/ shows a critical error"]);
-    assert.equal(still[1].ok, false);
-    assert.match(still[1].error, /still doesn't work.*wasn't working before/);
-    assert.deepEqual(run(["https://x/ unreachable: blocked", "https://x/ unreachable: blocked"])[1], { ok: true, key: "sb:b.zip", checked: false, note: "Couldn't check the site afterwards: https://x/ unreachable: blocked" }, "host blocks loopback: restored, unchecked");
-    assert.deepEqual(run([null], "$BADZIP = true;"), ["safety:both", "restore:backup", "restore:safety", "error: Extracting files failed (site put back as it was)", "0 temp files left"]);
-    assert.deepEqual(run([null], "$NOSPACE = true;"), ["error: Could not make a safety copy before restoring, so nothing was changed: disk full", "0 temp files left"]);
+    for (let i = 0; ; i++) {
+      try { sh("mysqladmin", [`--socket=${sock}`, "-uroot", "ping"]); break; } catch { if (i > 60) throw new Error("mysqld didn't start"); await new Promise((r) => setTimeout(r, 500)); }
+    }
+    const reports = (): Sent[] => { try { return readFileSync(`${W}/reports.jsonl`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+    // a step that crashes (on purpose: CRASH) exits with an error, like PHP on a site
+    const php = (action: string, args: unknown = {}, env: Record<string, string> = {}) => {
+      try { return sh("php", [`${H}boot.php`, action, JSON.stringify(args)], { STEP: "0.3", ...env }); } catch (e) { return String((e as { stdout?: string }).stdout ?? ""); }
+    };
+    // a job, step by step; a step killed without a word (no "continue") is picked up by the watchdog
+    const runJob = (cmd: string, args: unknown, env: Record<string, string> = {}, killStep?: number) => {
+      let seen = reports().length, steps = 1;
+      php("start", { cmd, args }, env);
+      for (;;) {
+        const fresh = reports().slice(seen);
+        seen += fresh.length;
+        const next = fresh.filter((r) => r.type === "continue").pop();
+        if (++steps > 300) throw new Error("too many steps");
+        if (next && next.data.step === killStep) { // as if the host killed PHP outright: nothing runs, nothing reports
+          killStep = undefined;
+          continue;
+        }
+        if (next) php("continue", next.data, env);
+        else if (php("state") !== "null") { php("age"); php("watchdog", {}, env); }
+        else return { steps, reports: reports() };
+      }
+    };
+    const setup = () => {
+      for (const d of ["site", "pieces"]) rmSync(`${W}/${d}`, { recursive: true, force: true });
+      mkdirSync(`${W}/pieces`);
+      for (const f of ["reports.jsonl", "events.log"]) rmSync(`${W}/${f}`, { force: true });
+      sh("mysql", [`--socket=${sock}`, "-uroot", "-e", readFileSync(`${H}setup.sql`, "utf8")]);
+      sh("php", [`${H}fixtures.php`]);
+      mkdirSync(`${W}/site/wp-content/plugins/wp-control-hub`, { recursive: true });
+      // the real plugin, with the functions the harness fakes renamed out of the way
+      const src = readFileSync(new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url), "utf8")
+        .replace("function wpch_status(", "function wpch_status_real(").replace("function wpch_health_problem(", "function wpch_health_problem_real(").replace("function wpch_admin_includes(", "function wpch_admin_includes_real(");
+      writeFileSync(`${W}/site/wp-content/plugins/wp-control-hub/wp-control-hub.php`, src);
+    };
+    const snap = () => JSON.parse(sh("php", [`${H}snap.php`]));
+    const health = (q: (string | null)[]) => writeFileSync(`${W}/health.json`, JSON.stringify(q));
+    const events = () => { try { return readFileSync(`${W}/events.log`, "utf8").trim().split("\n").sort(); } catch { return []; } };
+    type Sent = { type: string; ok: boolean; data: Record<string, unknown> & { volumes?: { first: number; last: number; size: number }[]; parts?: number; size?: number; key?: string; error?: string } };
+    const last = (rs: Sent[], type: string) => rs.filter((r) => r.type === type).pop()!;
+    const upload = (name: string) => ({ url: `http://127.0.0.1:${port}/api/store`, name, exp: "1", tok: "t" });
+    const mutate = () => {
+      sql(`DELETE FROM wp_posts WHERE ID % 3 = 0; UPDATE wp_options SET option_value = 'Changed' WHERE option_name = 'blogname';
+        UPDATE wp_options SET option_value = REPLACE(option_value, 's:3:"old"', 's:3:"new"') WHERE option_name = 'wpch_connection';
+        DELETE FROM wp_nopk WHERE a > 600; DROP TABLE IF EXISTS wp_compo; CREATE TABLE IF NOT EXISTS wp_extra (id int PRIMARY KEY); INSERT IGNORE INTO wp_child VALUES (99, 1);`);
+      writeFileSync(`${W}/site/index.php`, "<?php // hacked");
+      rmSync(`${W}/site/wp-content/themes/t/part-5.php`, { force: true });
+      writeFileSync(`${W}/site/wp-content/uploads/new-after-backup.txt`, "new");
+      writeFileSync(`${W}/site/wp-content/plugins/wp-control-hub/marker.txt`, "current connector");
+    };
+    const noLeftovers = (s: { temp: string[]; job: boolean; lock: boolean }) => {
+      assert.deepEqual(s.temp, [], "no temp files left");
+      assert.equal(s.job, false);
+      assert.equal(s.lock, false);
+      assert.equal(sql("SHOW TABLES LIKE 'wpch%'"), "", "no wpchr_/wpcho_ tables left");
+    };
+
+    // backup; the database connection drops in step 2, PHP runs out of memory in step 3, step 5 is killed outright,
+    // and every piece's first upload fails
+    setup(); health([]);
+    const original = snap();
+    const b = runJob("backup", { name: "x.zip", upload: upload("x.zip"), update: false }, { KILLDB: "2", CRASH: "3" }, 5);
+    const rep = last(b.reports, "backup");
+    assert.equal(rep.ok, true, JSON.stringify(rep));
+    assert.deepEqual(events(), ["crash", "killdb"]);
+    const vols = rep.data.volumes as { first: number; last: number; size: number }[];
+    assert.ok(vols.length >= 5 && b.steps >= 10, `${vols.length} volumes in ${b.steps} steps`);
+    vols.forEach((v, i) => assert.equal(v.first, i ? vols[i - 1].last + 1 : 1, "each volume's pieces follow the last"));
+    assert.equal(vols.at(-1)!.last, rep.data.parts);
+    assert.equal(rep.data.size, vols.reduce((n, v) => n + v.size, 0));
+    assert.equal(readdirSync(`${W}/pieces`).filter((f) => f.startsWith("x.zip.p")).length, rep.data.parts);
+    const s1 = snap();
+    noLeftovers(s1);
+    assert.deepEqual(s1.tables, original.tables);
+
+    // restore: as at the backup, except the hub connection (kept as it is now), the table and the file added since,
+    // and this plugin's own folder
+    mutate(); health([null, null]);
+    const changed = snap();
+    const r = runJob("restore", { key: rep.data.key, volumes: vols.length }, { NOEXC: "1", CRASH: "4" });
+    assert.deepEqual(last(r.reports, "restore"), { type: "restore", ok: true, data: { key: "sb:x.zip", checked: true, was_broken: false } });
+    const s2 = snap();
+    assert.deepEqual(s2.tables, { ...original.tables, wp_extra: changed.tables.wp_extra });
+    assert.equal(s2.blogname, "Original");
+    assert.equal(s2.secret, "new", "hub connection kept");
+    assert.deepEqual(s2.files, { ...original.files, "wp-content/uploads/new-after-backup.txt": changed.files["wp-content/uploads/new-after-backup.txt"] });
+    assert.equal(readFileSync(`${W}/site/wp-content/plugins/wp-control-hub/marker.txt`, "utf8"), "current connector");
+    assert.match(sql("SHOW CREATE TABLE wp_child"), /REFERENCES `wp_parent`/, "foreign key points at the live table");
+    noLeftovers(s2);
+
+    // a restore that breaks the site: tables and files go back, including removing files the restore added
+    mutate(); health([null, "https://x.test/ returned HTTP 500"]);
+    const before = snap();
+    const r3 = last(runJob("restore", { key: rep.data.key, volumes: vols.length }).reports, "restore");
+    assert.equal(r3.ok, false);
+    assert.equal(r3.data.rolled_back, true);
+    assert.match(String(r3.data.error), /didn't work \(https:\/\/x.test\/ returned HTTP 500\), so it was put back/);
+    const s3 = snap();
+    assert.deepEqual(s3.tables, before.tables);
+    assert.deepEqual(s3.files, before.files);
+    noLeftovers(s3);
+
+    // backup, then an update that breaks the site: its folder goes back at once, then the database
+    setup(); health(["https://x.test/ shows a critical error"]);
+    const pre = snap();
+    const updates = { UPDATES: JSON.stringify([{ id: "acme/main.php" }]) };
+    const u = last(runJob("backup", { name: "u.zip", upload: upload("u.zip"), update: true }, updates).reports, "update");
+    assert.deepEqual(u, { type: "update", ok: true, data: { updated: ["acme/main.php"], failed: [], errors: [], rolled_back: true, reason: "https://x.test/ shows a critical error" } });
+    const s4 = snap();
+    assert.deepEqual(s4.files, pre.files, "plugin folder as before (the file the update added is gone)");
+    assert.deepEqual(s4.tables, pre.tables, "database as before");
+    noLeftovers(s4);
+
+    // an update that works stays
+    setup(); health([null]);
+    assert.deepEqual(last(runJob("backup", { name: "v.zip", upload: upload("v.zip"), update: true }, updates).reports, "update").data, { updated: ["acme/main.php"], failed: [], errors: [], rolled_back: false });
+    assert.equal(snap().blogname, "changed by update");
   } finally {
-    execFileSync("rm", ["-rf", dir]);
+    hub.kill();
+    db.kill();
+    await new Promise((r) => db.once("exit", r));
+    rmSync(W, { recursive: true, force: true });
   }
 });
 
-test("connector database restore keeps the hub connection, activity log and job lock", () => {
-  const dir = execFileSync("mktemp", ["-d"]).toString().trim();
-  const harness = `
-    define('DIR', '${dir}'); define('WPCH_OPT', 'wpch_connection'); const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock']; $N = 0;
-    $O = ['wpch_connection' => ['secret' => 'new'], 'wpch_log' => ['today'], 'wpch_lock' => 999, 'blogname' => 'Now'];
-    function wpch_tmp($ext) { return DIR . '/t' . (++$GLOBALS['N']) . ".$ext"; }
-    function wpch_option($o) { return $GLOBALS['O'][$o] ?? false; }
-    function update_option($o, $v, $a = null) { $GLOBALS['O'][$o] = $v; }
-    function delete_option($o) { unset($GLOBALS['O'][$o]); }
-    function wpch_flush_option_cache($o) {}
-    function wpch_dump_db($f) { file_put_contents($f, 'now'); }
-    function wpch_import_db($f) { $GLOBALS['O'] = ['wpch_connection' => ['secret' => 'old'], 'wpch_log' => ['then'], 'wpch_lock' => 1, 'blogname' => 'Then']; }
-    $zip = DIR . '/b.zip'; $z = new ZipArchive(); $z->open($zip, ZipArchive::CREATE); $z->addFromString('wpch-db.sql', 'x'); $z->close();
-    $src = file_get_contents($argv[1]);
-    preg_match('/^function wpch_restore_db\\\\(.*?^}$/sm', $src, $m); eval($m[0]);
-    wpch_restore_db($zip);
-    echo json_encode($O);`;
-  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+test("stepped jobs on the hub: next steps sent quietly, restores told the volume count, one volume downloaded at a time", async () => {
+  const { continueJob, restore, backupDownload } = await import("./hub.ts");
+  const site: Site = { id: "s1", url: "https://a.com", secret: "sec", allowed_admins: "", created_at: 0, org_id: null };
+  const volumes = [{ first: 1, last: 2, size: 6 }, { first: 3, last: 4, size: 6 }, { first: 5, last: 5, size: 2 }];
+  const reports: Report[] = [
+    { id: 1, site_id: "s1", type: "backup", ok: 1, data: JSON.stringify({ key: "sb:v.zip", size: 14, parts: 5, volumes }), created_at: 1 },
+    { id: 2, site_id: "s1", type: "backup", ok: 1, data: JSON.stringify({ key: "sb:old.zip", size: 9, parts: 3 }), created_at: 1 },
+  ];
+  const env = {
+    HUB_URL: "https://hub.example",
+    DB: {
+      prepare: (sql: string) => ({
+        bind: (...a: unknown[]) => ({
+          first: async () => sql.includes("FROM sites") ? site
+            : sql.includes("FROM settings") ? JSON.stringify({ url: "https://box.example/dav", user: "u", password: "p" })
+            : reports.find((r) => r.site_id === a[0] && r.type === "backup" && JSON.parse(r.data).key === a[1]) ?? null,
+          run: async () => reports.push({ id: reports.length + 1, site_id: String(a[0]), type: String(a[1]), ok: Number(a[2]), data: String(a[3]), created_at: Number(a[4]) }),
+        }),
+      }),
+    },
+  } as unknown as Env;
+  const sent: { cmd: string; args: Record<string, unknown> }[] = [];
+  let siteStatus = 202;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const piece = String(url).match(/\.p(\d{3})$/);
+    if (piece) return new Response(`[${Number(piece[1])}]`); // WebDAV: piece n holds "[n]"
+    const { cmd, args } = JSON.parse(String(init?.body));
+    sent.push({ cmd, args });
+    return new Response(siteStatus === 202 ? JSON.stringify({ running: cmd }) : "Internal error", { status: siteStatus });
+  }) as typeof fetch;
   try {
-    assert.deepEqual(JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString()),
-      { wpch_connection: { secret: "new" }, wpch_log: ["today"], wpch_lock: 999, blogname: "Then" });
+    await continueJob(env, site, { job: "j1", step: 3, kind: "restore" });
+    assert.deepEqual(sent, [{ cmd: "continue", args: { job: "j1", step: 3 } }]);
+    assert.equal(reports.length, 2, "no \"started\" marker: the job is already showing as running");
+    await continueJob(env, site, { job: "j1", step: "x" });
+    assert.equal(sent.length, 1, "nonsense is ignored");
+    siteStatus = 500;
+    await continueJob(env, site, { job: "j1", step: 4, kind: "update" });
+    const failed = reports.at(-1)!;
+    assert.deepEqual([failed.type, failed.ok], ["update", 0], "a step that can't start ends the job");
+    assert.match(JSON.parse(failed.data).error, /^Couldn't start the next step: /);
+    siteStatus = 202;
+
+    sent.length = 0;
+    await restore(env, site, "sb:v.zip");
+    await restore(env, site, "sb:old.zip");
+    assert.deepEqual(sent.map((s) => s.args), [{ key: "sb:v.zip", volumes: 3 }, { key: "sb:old.zip" }]);
+
+    const download = async (file: string, vol?: string) => {
+      const ts = String(Math.floor(Date.now() / 1000));
+      const res = await backupDownload(env, new Request(`https://hub.example/api/backup?file=${encodeURIComponent(file)}${vol === undefined ? "" : `&vol=${vol}`}`, {
+        headers: { "x-wpch-site": "s1", "x-wpch-ts": ts, "x-wpch-sig": await sign("sec", ts, file) },
+      }));
+      return [res.status, res.status === 200 ? await res.text() : ""];
+    };
+    assert.deepEqual(await download("sb:v.zip", "1"), [200, "[3][4]"], "volume 2 = pieces 3 and 4");
+    assert.deepEqual(await download("sb:v.zip", "2"), [200, "[5]"]);
+    assert.deepEqual(await download("sb:v.zip", "3"), [404, ""]);
+    assert.deepEqual(await download("sb:v.zip", "1e0"), [404, ""]);
+    assert.deepEqual(await download("sb:v.zip"), [409, ""], "an older connector can't restore a backup in volumes");
+    assert.deepEqual(await download("sb:old.zip"), [200, "[1][2][3]"], "backups from before volumes come whole");
   } finally {
-    execFileSync("rm", ["-rf", dir]);
+    globalThis.fetch = realFetch;
   }
 });
 

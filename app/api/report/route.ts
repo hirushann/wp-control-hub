@@ -1,5 +1,5 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import { type Env, getSite, insertReport, REPORT_TYPES, saveProgress, sendCommand, verify } from "@/lib/hub";
+import { continueJob, type Env, getSite, insertReport, REPORT_TYPES, saveProgress, sendCommand, verify } from "@/lib/hub";
 
 // Plugin → hub. Must be reachable without Cloudflare Access (add a bypass rule for /api/report).
 export async function POST(req: Request) {
@@ -13,6 +13,11 @@ export async function POST(req: Request) {
   // where the running job is; overwritten each time, never kept as a report
   if (type === "progress") {
     await saveProgress(env, site.id, data ?? {});
+    return new Response(null, { status: 204 });
+  }
+  // a step of a backup, update or restore is done: start the next one (never kept as a report)
+  if (type === "continue") {
+    await continueJob(env, site, data ?? {});
     return new Response(null, { status: 204 });
   }
   if (!REPORT_TYPES.includes(type)) return new Response("Bad type", { status: 400 });

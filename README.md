@@ -7,11 +7,11 @@ Next.js dashboard on Cloudflare Workers (OpenNext + D1 + Cron) that manages many
 |---|---|
 | Malware scan every 2 days | Plugin checks core files against wordpress.org checksums, PHP in uploads, unknown files in core dirs, and known malicious code patterns |
 | Daily admin account check | Plugin lists administrators; hub flags more than `MAX_ADMINS` or anyone not in the site's allowed list |
-| Daily backup to a Hetzner Storage Box | Plugin zips files + DB dump and sends it to the hub in ≤90 MB pieces with a one-time upload ticket; the hub writes them to the Storage Box over WebDAV (sites never hold its password). Leftover temp files from killed jobs are cleaned up. |
+| Daily backup to a Hetzner Storage Box | Connector 0.13.0+ backs up in steps of under a minute, so hosts that stop every request after 2 minutes (Hostinger's shared servers) can finish: each step saves where it got to and reports "continue", and the hub sends the command that starts the next. The backup is a series of small zips (volumes): the database as SQL chunks of about 100 MB, read in batches that reconnect if MySQL drops the connection, then the files in batches of about 200 MB, each uploaded to the hub in ≤50 MB pieces with a one-time upload ticket as soon as it's made. The hub writes them to the Storage Box over WebDAV or FTPS (sites never hold its password). A step that dies is retried from its last save; the same point failing three times stops the job with the reason; a job the hub can't continue is picked up by the site's hourly watchdog. Leftover temp files are cleaned up. |
 | Manual backups | Database + files, database only, or files only (updates always take a full backup) |
 | Debug / maintenance mode | Toggle from the site page. Debug mode sets `WP_DEBUG` (never displayed to visitors), Debug log sets `WP_DEBUG_LOG` (writes `wp-content/debug.log` while debug mode is on), both in wp-config.php; maintenance shows visitors a 503 page while logged-in admins see the site |
-| Daily updates with rollback | After the backup, plugin updates core/plugins/themes, loads the home page and login page, and restores the backup automatically if either fails. Premium (non-wordpress.org) updates are skipped unless ticked on the site page |
-| Manual rollback / remote restore | Site page → Backups → Restore (backups taken before updates are marked "pre-update"). Connector 0.12.0+ makes a local safety copy first, then loads the home and login pages after restoring; if the site worked before and doesn't after, it puts the safety copy back and reports the restore as failed. The hub connection and the site's activity log survive a database restore |
+| Daily updates with rollback | After the backup, plugin updates core/plugins/themes one at a time, each after a local copy of the folder it replaces, and loads the home page and login page after each. If either fails, that folder goes back at once, then the others and the database (from the backup's export) are rolled back. Premium (non-wordpress.org) updates are skipped unless ticked on the site page |
+| Manual rollback / remote restore | Site page → Backups → Restore (backups taken before updates are marked "pre-update"). Connector 0.12.0+ makes a local safety copy first, then loads the home and login pages after restoring; if the site worked before and doesn't after, it puts the safety copy back and reports the restore as failed. 0.13.0+ restores in steps, one volume at a time: tables load into copies (`wpchr_…`) that are swapped in all at once, and the tables they replace are kept (`wpcho_…`) until the site has been checked; files are copied aside batch by batch, and an undo also removes files the restore added. The connector's own folder is never restored over. The hub connection and the site's activity log survive a database restore |
 
 Flow: hub sends a signed command → plugin queues it in WP-Cron and replies 202 → when done, plugin POSTs a signed report to `/api/report`.
 Both directions use HMAC-SHA256 with a per-site secret and a 5-minute timestamp window.
@@ -44,7 +44,7 @@ npm run db:init:local
 ```
 
 Create `.dev.vars` with `ADMIN_PASSWORD=...` and the three `GDRIVE_*` secrets, then `npm run dev`.
-`next dev` does not run `worker.ts`, so there is **no login in dev**; use `npm run preview` to test the real login gate. `npm test` checks hub/plugin signature compatibility.
+`next dev` does not run `worker.ts`, so there is **no login in dev**; use `npm run preview` to test the real login gate. `npm test` checks hub/plugin signature compatibility and much else; with `mysqld` installed it also runs the connector's backup, restore and update steps against a throwaway MySQL server (harness in `wp-plugin/tests/steps/`), crashes included.
 
 ## Hub users
 

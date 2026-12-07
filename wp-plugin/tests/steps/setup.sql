@@ -1,0 +1,10 @@
+DROP DATABASE IF EXISTS wp; CREATE DATABASE wp CHARACTER SET utf8mb4; USE wp;
+CREATE TABLE wp_options (option_id bigint unsigned NOT NULL AUTO_INCREMENT, option_name varchar(191) NOT NULL DEFAULT '', option_value longtext NOT NULL, autoload varchar(20) NOT NULL DEFAULT 'yes', PRIMARY KEY (option_id), UNIQUE KEY option_name (option_name)) ENGINE=InnoDB;
+INSERT INTO wp_options (option_name, option_value) VALUES ('siteurl','https://x.test'),('blogname','Original'),('wpch_connection','a:3:{s:3:"hub";s:12:"https://hub/";s:2:"id";s:2:"s1";s:6:"secret";s:3:"old";}'),('wpch_log','a:0:{}');
+CREATE TABLE wp_posts (ID bigint unsigned NOT NULL AUTO_INCREMENT, post_title text, post_content longtext, post_blob longblob, post_date datetime NULL, PRIMARY KEY (ID)) ENGINE=InnoDB;
+CREATE TABLE wp_nopk (a int, b varchar(50)) ENGINE=InnoDB;
+CREATE TABLE wp_compo (a int NOT NULL, b int NOT NULL, v text, PRIMARY KEY (a,b)) ENGINE=InnoDB;
+CREATE TABLE wp_parent (id int NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB;
+CREATE TABLE wp_child (id int NOT NULL, parent_id int, PRIMARY KEY (id), CONSTRAINT fk_wp_child_parent FOREIGN KEY (parent_id) REFERENCES wp_parent (id) ON DELETE CASCADE) ENGINE=InnoDB;
+CREATE TABLE other_app (id int PRIMARY KEY);
+INSERT INTO other_app VALUES (1);

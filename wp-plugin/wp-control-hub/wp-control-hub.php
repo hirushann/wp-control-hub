@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.12.0
+ * Version: 0.13.0
  * Requires PHP: 7.4
  */
 
@@ -180,8 +180,9 @@ function wpch_notice() {
 }
 
 function wpch_backups_section() {
-	$since = (int) wpch_option('wpch_lock');
-	$busy  = $since && time() - $since < 2 * HOUR_IN_SECONDS;
+	$job   = wpch_option('wpch_job');
+	$since = (int) (is_array($job) && !empty($job['started']) ? $job['started'] : wpch_option('wpch_lock')); // the lock is renewed every step
+	$busy  = wpch_job_running();
 	$form  = '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="display:inline"%s>'
 		. '<input type="hidden" name="action" value="wpch_action">' . wp_nonce_field('wpch_action', '_wpnonce', true, false);
 	echo '<p>Stored on the hub\'s backup storage, not on this server. The hub also backs up every night before installing updates.</p>';
@@ -411,11 +412,18 @@ function wpch_check_request(WP_REST_Request $r) {
 function wpch_command(WP_REST_Request $r) {
 	$p   = json_decode($r->get_body(), true);
 	$cmd = $p['cmd'] ?? '';
-	if (!in_array($cmd, ['status', 'scan', 'backup', 'restore', 'connector', 'user', 'settings'], true)) {
+	if (!in_array($cmd, ['status', 'scan', 'backup', 'restore', 'connector', 'user', 'settings', 'continue'], true)) {
 		return new WP_Error('wpch_cmd', 'Unknown command', ['status' => 400]);
 	}
+	// Hostinger hands a long-running request to PHP a second time, minutes later; a signed request is acted on once
+	$sig  = (string) $r->get_header('x-wpch-sig');
+	$seen = wpch_option('wpch_seen');
+	$seen = array_filter(is_array($seen) ? $seen : [], fn($t) => $t > time() - 900);
+	if (isset($seen[$sig])) return new WP_REST_Response(['ignored' => $cmd], 200);
+	$seen[$sig] = time();
+	wpch_put_option('wpch_seen', $seen);
 	$args = (array) ($p['args'] ?? []);
-	wpch_log('in', $cmd, true, wpch_log_request($cmd, $args));
+	if ($cmd !== 'continue') wpch_log('in', $cmd, true, wpch_log_request($cmd, $args)); // steps aren't worth a log line each
 	// Answer the hub, then do the work in this same PHP process once the response is out. WP-cron only runs on visits
 	// and is broken outright on some sites (one crashing event stops every run), which left jobs queued forever.
 	if (wpch_can_finish_request()) {
@@ -448,9 +456,10 @@ function wpch_finish_request() {
 
 /* ---------- Site → hub: signed report ---------- */
 
+// true when the hub got it
 function wpch_report($type, $ok, $data) {
 	$c = wpch_conn();
-	if (!$c) return;
+	if (!$c) return false;
 	$body = wp_json_encode(['type' => $type, 'ok' => $ok, 'data' => $data]);
 	$ts   = (string) time();
 	$res  = wp_remote_post(rtrim($c['hub'], '/') . '/api/report', [
@@ -459,8 +468,11 @@ function wpch_report($type, $ok, $data) {
 		'body'    => $body,
 	]);
 	$code = is_wp_error($res) ? 0 : (int) wp_remote_retrieve_response_code($res);
-	$sent = $code >= 200 && $code < 300 ? '' : ' (not delivered to the hub: ' . (is_wp_error($res) ? $res->get_error_message() : 'HTTP ' . $code) . ')';
+	$delivered = $code >= 200 && $code < 300;
+	if ($type === 'continue') return $delivered; // the caller retries; steps aren't worth a log line each
+	$sent = $delivered ? '' : ' (not delivered to the hub: ' . (is_wp_error($res) ? $res->get_error_message() : 'HTTP ' . $code) . ')';
 	wpch_log('out', $type, (bool) $ok, wpch_log_result($type, $ok, (array) $data) . $sent);
+	return $delivered;
 }
 
 /* ---------- Progress: what the running job is doing, for the hub's Activity page ----------
@@ -582,30 +594,25 @@ function wpch_run_job($cmd, $args) {
 	ignore_user_abort(true);
 	@set_time_limit(0);
 	wp_raise_memory_limit('admin');
+	// the next step of a backup, update or restore
+	if ($cmd === 'continue') {
+		$s = wpch_job();
+		// a repeated or out-of-date request (that step already ran, or the job ended): nothing to do
+		if (!$s || ($args['job'] ?? '') !== $s['id'] || (int) ($args['step'] ?? -1) !== (int) $s['step']) return;
+		if (isset($s['running']) && time() - (int) $s['saved'] < 3 * MINUTE_IN_SECONDS) return; // another request has it
+		wpch_job_run($s);
+		return;
+	}
 	// one heavy job at a time: a second backup during an update would zip a half-updated site
-	$heavy = in_array($cmd, ['backup', 'restore'], true);
-	if ($heavy) {
+	if (in_array($cmd, ['backup', 'restore'], true)) {
 		if (wpch_job_running()) {
 			wpch_report($cmd, false, ['error' => 'Skipped: another backup, update or restore is still running on this site.']);
 			return;
 		}
-		update_option('wpch_lock', time(), false);
-		wpch_flush_option_cache('wpch_lock');
-		wpch_clean_tmp(0); // we hold the lock, so anything still in the temp folder is a leftover
-		// a PHP fatal error (out of memory, time limit) skips finally{}, but shutdown functions still run:
-		// delete the half-made backup, free the lock and tell the hub now instead of leaving it waiting
-		register_shutdown_function(function () use (&$heavy, $cmd) {
-			if (!$heavy) return; // finished normally
-			wpch_clean_tmp(0);
-			delete_option('wpch_lock');
-			@ini_set('memory_limit', '-1'); // the report needs a little memory; a fatal may have used it all
-			$e   = error_get_last();
-			$why = $e && in_array($e['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true) ? $e['message'] : 'PHP stopped before it finished';
-			try {
-				wpch_report($cmd, false, ['error' => "Stopped: $why. Temporary backup files were deleted."]);
-			} catch (Throwable $t) {
-			}
-		});
+		if ($old = wpch_job()) wpch_job_fail($old, 'Stopped: it stalled between steps, and a new backup or restore has started.');
+		wpch_clean_tmp(0); // nothing runs, so anything still in the temp folder is a leftover
+		wpch_job_run(['id' => wp_generate_password(20, false), 'cmd' => $cmd, 'kind' => $cmd, 'step' => 0, 'stage' => 'start', 'started' => time(), 'args' => $args]);
+		return;
 	}
 	$GLOBALS['wpch_job'] = $cmd;
 	wpch_phase(0, 100);
@@ -613,20 +620,12 @@ function wpch_run_job($cmd, $args) {
 		switch ($cmd) {
 			case 'status':  wpch_report('status', true, wpch_status() + ['cleaned' => wpch_clean_leftovers()]); break;
 			case 'scan':    wpch_report('scan', true, wpch_scan()); break;
-			case 'backup':  wpch_backup($args); break;
-			case 'restore': wpch_restore($args); break;
 			case 'connector': wpch_self_update(); break;
 			case 'user':    wpch_user($args); break;
 			case 'settings': wpch_settings($args); break;
 		}
 	} catch (Throwable $e) {
 		wpch_report($cmd, false, ['error' => $e->getMessage()]);
-	} finally {
-		if ($heavy) {
-			delete_option('wpch_lock');
-			wpch_flush_option_cache('wpch_lock');
-			$heavy = false; // tells the shutdown function the job ended normally
-		}
 	}
 }
 
@@ -780,286 +779,958 @@ function wpch_scan() {
 	return ['findings' => $findings];
 }
 
-/* ---------- Backup / update / restore ---------- */
+/* ---------- Backup / update / restore: a chain of short steps ----------
+   Hostinger's shared servers stop every PHP request after about 2 minutes, whatever max_execution_time says, so big
+   backups never finished there. Backups (and the updates after them) and restores now run as a chain of steps of at
+   most WPCH_STEP_SECONDS: a step does small pieces of work, saves where it got to after each (the wpch_job option), and
+   when its time is up asks the hub for a "continue" command, which runs the next step in a new request.
 
-function wpch_tmp($ext) {
+   A backup is a series of volumes, each a small zip uploaded as soon as it's made: the database as SQL chunks of about
+   100 MB (wpch-db.sql in each), then the files in batches of about 200 MB. The hub stores their pieces one after another
+   and records which pieces make up each volume. A restore downloads and applies one volume at a time. Tables are
+   restored into copies (wpchr_…) and swapped in all at once, so the site keeps working while they load; the tables they
+   replace are kept (wpcho_…) until the restored site has been checked, so a failed restore can be undone. */
+
+defined('WPCH_STEP_SECONDS') || define('WPCH_STEP_SECONDS', 50);
+defined('WPCH_VOLUME_BYTES') || define('WPCH_VOLUME_BYTES', 200 * MB_IN_BYTES);
+defined('WPCH_PIECE_BYTES') || define('WPCH_PIECE_BYTES', 50 * MB_IN_BYTES);
+defined('WPCH_SQL_CHUNK_BYTES') || define('WPCH_SQL_CHUNK_BYTES', 100 * MB_IN_BYTES);
+// already compressed: stored in the zip as they are, which is much faster than compressing them again
+const WPCH_STORE_EXT = '/\.(jpe?g|png|gif|webp|avif|heic|mp4|m4v|mov|webm|mp3|m4a|ogg|zip|gz|tgz|bz2|xz|7z|rar|woff2?|pdf)$/i';
+const WPCH_TMP_PREFIX = 'wpchr_';
+const WPCH_OLD_PREFIX = 'wpcho_';
+
+class WPCH_Yield extends Exception {}
+
+function wpch_tmp_dir() {
 	wp_mkdir_p(WPCH_DIR);
 	if (!file_exists(WPCH_DIR . '/.htaccess')) {
 		file_put_contents(WPCH_DIR . '/.htaccess', "Require all denied\nDeny from all\n");
 		file_put_contents(WPCH_DIR . '/index.php', '<?php // Silence');
 	}
-	return WPCH_DIR . '/' . wp_generate_password(24, false) . ".$ext"; // unguessable name, deleted after use
+	return WPCH_DIR;
 }
 
-// One statement per line (values escaped, CREATE flattened) so import can stream line by line.
-function wpch_dump_db($file) {
+// the job's temp files: job-<unguessable id>-<what>, deleted when it ends
+function wpch_job_path(array $s, $what) {
+	return wpch_tmp_dir() . "/job-{$s['id']}-$what";
+}
+
+// seconds left in this step, counted from the start of the request, as the host counts
+function wpch_time_left() {
+	return WPCH_STEP_SECONDS - (microtime(true) - ($GLOBALS['wpch_t0'] ?? $_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)));
+}
+
+// the next piece of work takes up to about $sec seconds: without that much left, it waits for the next step. A fresh
+// step always has enough (capped at 80% of a step), so every step gets something done.
+function wpch_need($sec) {
+	if (wpch_time_left() < min($sec, WPCH_STEP_SECONDS * 0.8)) throw new WPCH_Yield();
+}
+
+// end of a few seconds' work that stops at any point (listing files, loading SQL): 3 s, less near the step's end
+function wpch_slice() {
+	return microtime(true) + max(0.5, min(3, wpch_time_left() - 2));
+}
+
+// a piece of work that failed for a passing reason (a download or upload): try it again in the next step
+function wpch_retry_later(array &$s, $why) {
+	$s['err'] = $why;
+	throw new WPCH_Yield();
+}
+
+// our options, written straight to the database (no hooks, no stale object cache in the way)
+function wpch_put_option($name, $value) {
 	global $wpdb;
-	$dbh = $wpdb->dbh;
-	$out = fopen($file, 'wb');
-	fwrite($out, "SET NAMES " . ($wpdb->charset ?: "utf8mb4") . ";\nSET FOREIGN_KEY_CHECKS=0;\n");
-	$tables = $wpdb->get_col($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($wpdb->base_prefix) . '%'));
-	foreach ($tables as $i => $t) {
-		wpch_progress('Exporting the database', 100 * $i / max(1, count($tables)));
-		$create = $wpdb->get_row("SHOW CREATE TABLE `$t`", ARRAY_N)[1];
-		fwrite($out, "DROP TABLE IF EXISTS `$t`;\n" . str_replace(["\r", "\n"], ' ', $create) . ";\n");
-		$res = mysqli_query($dbh, "SELECT * FROM `$t`", MYSQLI_USE_RESULT);
-		if (!$res) throw new Exception("Dump of $t failed: " . mysqli_error($dbh));
-		while ($row = mysqli_fetch_row($res)) {
-			$vals = array_map(function ($v) use ($dbh) {
-				return $v === null ? 'NULL' : "'" . mysqli_real_escape_string($dbh, $v) . "'";
-			}, $row);
-			fwrite($out, "INSERT INTO `$t` VALUES (" . implode(',', $vals) . ");\n");
-		}
-		mysqli_free_result($res);
-	}
-	fclose($out);
+	$wpdb->query($wpdb->prepare("INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)", $name, maybe_serialize($value)));
+	wpch_flush_option_cache($name);
 }
 
-function wpch_import_db($file) {
+function wpch_delete_option($name) {
 	global $wpdb;
-	$in = fopen($file, 'rb');
-	while (($line = fgets($in)) !== false) {
-		$line = rtrim($line, "\r\n");
-		if ($line !== '' && !mysqli_query($wpdb->dbh, $line)) {
-			$err = mysqli_error($wpdb->dbh);
-			fclose($in);
-			throw new Exception("SQL import failed: $err");
-		}
-	}
-	fclose($in);
-	wp_cache_flush();
+	$wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name = %s", $name));
+	wpch_flush_option_cache($name);
 }
 
-// shortcut: assumes wp-content lives inside ABSPATH and the site fits in one S3 PUT (5 GB); use multipart upload beyond that
-// $scope: 'both' | 'db' | 'files'
-function wpch_make_backup($scope = 'both') {
-	$zipfile = wpch_tmp('zip');
-	$zip = new ZipArchive();
-	if ($zip->open($zipfile, ZipArchive::CREATE) !== true) throw new Exception('Cannot create zip');
-	$sql = null;
-	$ok  = false;
+function wpch_job() {
+	global $wpdb;
+	$raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", 'wpch_job'));
+	$s = $raw === null ? null : maybe_unserialize($raw);
+	return is_array($s) ? $s : null;
+}
+
+function wpch_job_save(array &$s) {
+	$s['saved'] = time();
+	wpch_put_option('wpch_job', $s);
+	wpch_put_option('wpch_lock', time());
+}
+
+function wpch_job_end(array $s) {
+	foreach ((array) glob(WPCH_DIR . "/job-{$s['id']}-*") as $f) @unlink($f);
+	wpch_delete_option('wpch_job');
+	wpch_delete_option('wpch_lock');
+}
+
+function wpch_job_fail(array $s, $error) {
 	try {
-		// share of the backup: database export, listing files, compressing (the slow part), then uploading (wpch_store)
-		[$from, $to] = $GLOBALS['wpch_phase'] ?? [0, 100];
-		$at = fn($a, $b) => wpch_phase($from + ($to - $from) * $a / 100, $from + ($to - $from) * $b / 100);
-		if ($scope !== 'files') {
-			$at(0, $scope === 'db' ? 50 : 15);
-			$sql = wpch_tmp('sql');
-			wpch_dump_db($sql);
-			$zip->addFile($sql, 'wpch-db.sql');
-		}
-		if ($scope !== 'db') {
-			$at(15, 20);
-			$n = 0;
-			foreach (wpch_files(ABSPATH) as $path) {
-				if (preg_match(WPCH_SKIP, $path)) continue;
-				$zip->addFile($path, substr($path, strlen(ABSPATH)));
-				if (++$n % 2000 === 0) wpch_progress("Collecting files ($n so far)", null);
-			}
-		}
-		$at($scope === 'db' ? 50 : 20, 60);
-		wpch_progress('Compressing', 0);
-		// libzip does the real work in close(); PHP 8+ can report how far it got
-		if (method_exists($zip, 'registerProgressCallback')) $zip->registerProgressCallback(0.01, fn($r) => wpch_progress('Compressing', 100 * $r));
-		$ok = $zip->close();
-		$at(60, 100);
-	} finally {
-		// a failed dump or zip used to leave both files behind
-		if ($sql) @unlink($sql);
-		if (!$ok) @unlink($zipfile);
+		wpch_drop_tables(WPCH_TMP_PREFIX); // a restore's half-loaded tables
+	} catch (Throwable $e) {
 	}
-	if (!$ok) throw new Exception('Writing backup zip failed (is the disk full?)');
-	return $zipfile;
+	wpch_job_end($s);
+	if (($s['stage'] ?? '') === 'undo') $error = "The restore failed, and putting the site back failed too: $error";
+	wpch_report($s['kind'], false, ['error' => $error] + (isset($s['key']) ? ['key' => $s['key']] : []));
 }
 
-// Sends the zip to the hub in pieces (Cloudflare caps a request at 100 MB); the hub writes them to the backup storage.
-// $u = the one-time upload ticket from the backup command.
-function wpch_store($file, $u, $chunk = 90 * MB_IN_BYTES) {
-	$size  = filesize($file);
-	$parts = max(1, (int) ceil($size / $chunk));
-	$c     = wpch_conn();
-	$fh    = fopen($file, 'rb');
-	try {
-		for ($i = 1; $i <= $parts; $i++) {
-			wpch_progress("Uploading piece $i of $parts", 100 * ($i - 1) / $parts);
-			$len = min($chunk, $size - ($i - 1) * $chunk);
-			$url = add_query_arg(['name' => $u['name'], 'part' => $i, 'exp' => $u['exp'], 'tok' => $u['tok']], $u['url']);
-			for ($try = 1; ; $try++) {
-				fseek($fh, ($i - 1) * $chunk);
-				$ch = curl_init($url);
-				curl_setopt_array($ch, [
-					CURLOPT_UPLOAD         => true, // PUT, streamed from disk
-					CURLOPT_INFILE         => $fh,
-					CURLOPT_INFILESIZE     => $len,
-					CURLOPT_RETURNTRANSFER => true,
-					CURLOPT_TIMEOUT        => 900,
-					CURLOPT_HTTPHEADER     => ['Content-Type: application/octet-stream', 'x-wpch-site: ' . $c['id']],
-				]);
-				$res  = curl_exec($ch);
-				$code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-				$err  = curl_error($ch);
-				if (PHP_VERSION_ID < 80000) curl_close($ch); // a no-op since PHP 8.0, deprecated in 8.5
-				if ($code === 201) break;
-				if ($try >= 3) throw new Exception("Upload of backup piece $i/$parts failed (HTTP $code): " . ($err ?: substr((string) $res, 0, 300)));
-				sleep(5 * $try);
-			}
-		}
-	} finally {
-		fclose($fh);
+// saves the job and asks the hub to start its next step
+function wpch_job_next(array $s) {
+	$s['step']++;
+	unset($s['running']);
+	wpch_job_save($s);
+	for ($try = 1; $try <= 3; $try++) {
+		if (wpch_report('continue', true, ['job' => $s['id'], 'step' => $s['step'], 'kind' => $s['kind']])) return;
+		sleep(5);
 	}
-	return ['key' => 'sb:' . $u['name'], 'parts' => $parts];
+	// the hub can't be reached: the hourly watchdog runs the next step
 }
 
-// Our temp files: backup zips, SQL dumps, and libzip's half-written "<name>.zip.XXXXXX" from a zip that never finished
-// closing. Not .htaccess (glob skips dotfiles) or index.php, which keep the folder closed to the web.
-function wpch_tmp_files() {
-	return array_values(array_filter((array) glob(WPCH_DIR . '/*'), fn($f) => is_file($f) && basename($f) !== 'index.php'));
+// where the job is, for noticing a step that keeps failing at the same point
+function wpch_job_pos(array $s) {
+	unset($s['step'], $s['saved'], $s['running'], $s['tries'], $s['pos'], $s['err'], $s['stalls']);
+	return md5(serialize($s));
 }
 
-// Deletes temp files older than $max_age seconds; returns the bytes freed. A job PHP never finished (killed on a time
-// or memory limit) skips its own cleanup, and those leftovers filled up sites' disks.
-function wpch_clean_tmp($max_age) {
-	$freed = 0;
-	foreach (wpch_tmp_files() as $f) {
-		if (time() - (int) @filemtime($f) < $max_age) continue;
-		$size = (int) @filesize($f);
-		if (@unlink($f)) $freed += $size;
+// One step: run the job's stages (wpch_<cmd>_<stage>) until it's done or this step's time is up.
+function wpch_job_run(array $s) {
+	ignore_user_abort(true);
+	@set_time_limit(0);
+	wp_raise_memory_limit('admin');
+	$GLOBALS['wpch_job'] = $s['cmd'];
+	wpch_phase(0, !empty($s['update']) && $s['kind'] === 'backup' ? 50 : 100);
+	$pos = wpch_job_pos($s);
+	$s['tries'] = ($s['pos'] ?? '') === $pos ? ($s['tries'] ?? 0) + 1 : 0;
+	$s['pos'] = $pos;
+	if ($s['tries'] >= 3) {
+		wpch_job_fail($s, 'Stopped: the same part of the job failed three times in a row' . (!empty($s['err']) ? " ({$s['err']})" : ''));
+		return;
 	}
-	return $freed;
-}
-
-// a backup, update or restore holds the lock; after 2 hours it counts as dead (the process was killed)
-function wpch_job_running() {
-	$since = (int) wpch_option('wpch_lock');
-	return $since && time() - $since < 2 * HOUR_IN_SECONDS;
-}
-
-// leftovers of jobs that died: everything when no job runs, else only what no live job can still be writing
-function wpch_clean_leftovers() {
-	return wpch_clean_tmp(wpch_job_running() ? 6 * HOUR_IN_SECONDS : 0);
-}
-
-// hourly, so leftovers go even when the hub doesn't check this site for a while
-add_action('wpch_cleanup', 'wpch_clean_leftovers');
-add_action('init', function () {
-	if (!wp_next_scheduled('wpch_cleanup')) wp_schedule_event(time() + HOUR_IN_SECONDS, 'hourly', 'wpch_cleanup');
-});
-register_deactivation_hook(__FILE__, function () {
-	wp_clear_scheduled_hook('wpch_cleanup');
-	wpch_clean_tmp(0);
-});
-
-// Our own options come through a database restore unchanged: the hub connection (it may have been re-paired since
-// the backup), the activity log, and the lock of the job doing the restore.
-const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock'];
-
-function wpch_restore_db($zipfile) {
-	$sql    = wpch_tmp('sql');
-	$safety = wpch_tmp('sql');
-	$keep   = [];
-	foreach (WPCH_KEEP_OPTIONS as $o) $keep[$o] = wpch_option($o);
-	try {
-		if (!copy("zip://$zipfile#wpch-db.sql", $sql)) throw new Exception('Cannot read database dump from backup');
-		wpch_dump_db($safety);
+	$s['running'] = $s['step'];
+	wpch_job_save($s);
+	// PHP stopped mid-step (the host's time limit, out of memory): the next step tries again from the last save
+	$finished = false;
+	$id = $s['id'];
+	register_shutdown_function(function () use (&$finished, $id) {
+		if ($finished) return;
+		@ini_set('memory_limit', '-1');
+		$e = error_get_last();
+		$saved = wpch_job();
+		if (!$saved || $saved['id'] !== $id) return;
+		$saved['err'] = $e && in_array($e['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true) ? $e['message'] : 'PHP stopped before the step finished';
 		try {
-			wpch_import_db($sql);
+			wpch_job_next($saved);
+		} catch (Throwable $t) {
+		}
+	});
+	for (;;) {
+		try {
+			while ($s['stage'] !== 'done') {
+				wpch_need(5);
+				$fn = "wpch_{$s['cmd']}_{$s['stage']}";
+				$fn($s);
+				wpch_job_save($s);
+			}
+			wpch_job_end($s);
+			break;
+		} catch (WPCH_Yield $y) {
+			$finished = true;
+			wpch_job_next($s);
+			return;
 		} catch (Throwable $e) {
-			wpch_import_db($safety);
-			throw $e;
+			// a restore or update that already changed the site puts it back instead of stopping
+			$undo = "wpch_{$s['cmd']}_failed";
+			if (function_exists($undo) && $undo($s, $e)) {
+				wpch_job_save($s);
+				continue;
+			}
+			wpch_job_fail($s, $e->getMessage());
+			break;
 		}
-	} finally {
-		@unlink($sql);
-		@unlink($safety);
-		foreach ($keep as $o => $v) {
-			if ($v === false) delete_option($o);
-			else update_option($o, $v, false);
-			wpch_flush_option_cache($o);
+	}
+	$finished = true;
+}
+
+// hourly: a job that stopped between steps (the hub couldn't start the next one) gets its next step here, twice at most
+function wpch_job_watchdog() {
+	$s = wpch_job();
+	if (!$s || time() - (int) ($s['saved'] ?? 0) < 10 * MINUTE_IN_SECONDS) return;
+	$s['stalls'] = ($s['stalls'] ?? 0) + 1;
+	if ($s['stalls'] > 2) {
+		wpch_job_fail($s, 'Stopped: the job stalled between steps (the hub could not start the next one)');
+		return;
+	}
+	unset($s['running']);
+	wpch_job_run($s);
+}
+
+/* ---------- Database: export in batches, restore into copies ---------- */
+
+// a query that survives "MySQL server has gone away": connect again and repeat it (exports read in batches, so a
+// repeat is cheap)
+function wpch_db_query($sql) {
+	global $wpdb;
+	for ($try = 1; ; $try++) {
+		try {
+			$res = mysqli_query($wpdb->dbh, $sql);
+			$err = $res ? null : [mysqli_errno($wpdb->dbh), mysqli_error($wpdb->dbh)];
+		} catch (mysqli_sql_exception $e) {
+			$res = false;
+			$err = [$e->getCode(), $e->getMessage()];
 		}
+		if ($res) return $res;
+		if (!in_array($err[0], [2006, 2013], true) || $try >= 3) throw new Exception("Database error: {$err[1]}");
+		sleep($try);
+		if (!$wpdb->check_connection(false)) $wpdb->db_connect(false);
 	}
 }
 
-// what a backup zip holds: 'both', 'db' or 'files'
-function wpch_zip_scope($zipfile) {
-	$zip = new ZipArchive();
-	if ($zip->open($zipfile) !== true) throw new Exception('Cannot open backup zip');
-	$db    = $zip->locateName('wpch-db.sql') !== false;
-	$files = $zip->numFiles > ($db ? 1 : 0);
-	$zip->close();
-	return $db && $files ? 'both' : ($db ? 'db' : 'files');
+function wpch_db_tables($like) {
+	global $wpdb;
+	$res = wpch_db_query("SHOW FULL TABLES LIKE '" . mysqli_real_escape_string($wpdb->dbh, $wpdb->esc_like($like)) . "%'");
+	$tables = [];
+	while ($row = mysqli_fetch_row($res)) {
+		if ($row[1] === 'BASE TABLE') $tables[] = $row[0]; // views would need the tables they read; WordPress has none
+	}
+	mysqli_free_result($res);
+	return $tables;
 }
 
-function wpch_restore_zip($zipfile) {
+function wpch_drop_tables($prefix) {
+	$tables = wpch_db_tables($prefix);
+	if (!$tables) return;
+	wpch_db_query('SET FOREIGN_KEY_CHECKS=0');
+	wpch_db_query('DROP TABLE IF EXISTS `' . implode('`, `', $tables) . '`');
+}
+
+// a table's single whole-number primary key, for reading it in key order without OFFSET (slow on big tables); '' = none
+function wpch_db_int_key($t) {
+	global $wpdb;
+	$res  = wpch_db_query("SHOW KEYS FROM `$t` WHERE Key_name = 'PRIMARY'");
+	$cols = [];
+	while ($r = mysqli_fetch_assoc($res)) $cols[] = $r['Column_name'];
+	mysqli_free_result($res);
+	if (count($cols) !== 1) return '';
+	$res  = wpch_db_query("SHOW COLUMNS FROM `$t` WHERE Field = '" . mysqli_real_escape_string($wpdb->dbh, $cols[0]) . "'");
+	$type = (string) (mysqli_fetch_assoc($res)['Type'] ?? '');
+	mysqli_free_result($res);
+	return preg_match('/^(tiny|small|medium|big)?int\b/i', $type) ? $cols[0] : '';
+}
+
+function wpch_sql_file(array $s, $chunk) {
+	return wpch_job_path($s, sprintf('db-%04d.sql', $chunk));
+}
+
+// Appends to the export's current chunk; a new chunk (with the session settings first) every WPCH_SQL_CHUNK_BYTES.
+// Opening a chunk cuts it back to the saved size: anything after that came from a step that didn't finish.
+function wpch_sql_write(array $s, array &$db, $text) {
+	global $wpdb;
+	static $fh = null, $open = '';
+	if (empty($db['chunk']) || $db['bytes'] >= WPCH_SQL_CHUNK_BYTES) {
+		$db['chunk'] = ($db['chunk'] ?? 0) + 1;
+		$db['bytes'] = 0;
+	}
+	$file = wpch_sql_file($s, $db['chunk']);
+	if ($open !== $file) {
+		if ($fh) fclose($fh);
+		$fh = fopen($file, 'cb');
+		if (!$fh) throw new Exception('Cannot write the database export (is the disk full?)');
+		$open = $file;
+		ftruncate($fh, $db['bytes']);
+		fseek($fh, 0, SEEK_END);
+	}
+	if (!$db['bytes']) $text = 'SET NAMES ' . ($wpdb->charset ?: 'utf8mb4') . ";\nSET FOREIGN_KEY_CHECKS=0;\n" . $text;
+	if (fwrite($fh, $text) !== strlen($text)) throw new Exception('Writing the database export failed (is the disk full?)');
+	fflush($fh);
+	$db['bytes'] += strlen($text);
+}
+
+// One table's start, or one batch of its rows. One statement per line (values escaped, CREATE flattened), so the
+// restore can read it line by line.
+function wpch_dump_some(array $s, array &$db) {
+	global $wpdb;
+	$t = $db['tables'][$db['t']];
+	if (!isset($db['key'])) {
+		$res    = wpch_db_query("SHOW CREATE TABLE `$t`");
+		$create = mysqli_fetch_row($res)[1];
+		mysqli_free_result($res);
+		$key = wpch_db_int_key($t);
+		wpch_sql_write($s, $db, "DROP TABLE IF EXISTS `$t`;\n" . str_replace(["\r", "\n"], ' ', $create) . ";\n");
+		$db += ['n' => 500];
+		$db['key'] = $key;
+		$db['after'] = null;
+		$db['offset'] = 0;
+		return;
+	}
+	$n   = $db['n'];
+	$key = $db['key'];
+	$sql = $key !== ''
+		? "SELECT * FROM `$t`" . ($db['after'] !== null ? " WHERE `$key` > {$db['after']}" : '') . " ORDER BY `$key` LIMIT $n"
+		: "SELECT * FROM `$t` LIMIT {$db['offset']}, $n";
+	$res = wpch_db_query($sql);
+	$ki  = null;
+	if ($key !== '') {
+		foreach (mysqli_fetch_fields($res) as $i => $f) if ($f->name === $key) $ki = $i;
+	}
+	$dbh = $wpdb->dbh;
+	$out = '';
+	$count = 0;
+	$last = null;
+	while ($row = mysqli_fetch_row($res)) {
+		$out .= "INSERT INTO `$t` VALUES (" . implode(',', array_map(fn($v) => $v === null ? 'NULL' : "'" . mysqli_real_escape_string($dbh, $v) . "'", $row)) . ");\n";
+		if ($ki !== null) $last = $row[$ki];
+		$count++;
+	}
+	mysqli_free_result($res);
+	if ($count) wpch_sql_write($s, $db, $out);
+	if ($count < $n) {
+		unset($db['key'], $db['after'], $db['offset']); // this table is done
+		$db['t']++;
+	} else {
+		if ($ki !== null && !preg_match('/^-?\d+$/', (string) $last)) throw new Exception("Unexpected key value in $t");
+		$db['after'] = $last;
+		$db['offset'] += $count;
+	}
+	// big rows (post content, serialized options): fewer per batch; small ones: more
+	$db['n'] = strlen($out) > 8 * MB_IN_BYTES ? max(20, intdiv($n, 2)) : (strlen($out) < MB_IN_BYTES ? min(5000, $n * 2) : $n);
+}
+
+function wpch_table_name($prefix, $t) {
+	global $wpdb;
+	return $prefix . (strpos($t, $wpdb->base_prefix) === 0 ? substr($t, strlen($wpdb->base_prefix)) : $t);
+}
+
+// an export line, aimed at the wpchr_ copy of its table. INSERT IGNORE: lines that a step which didn't finish already
+// ran are run again, and mustn't stop the restore.
+function wpch_import_line($line, array &$tables) {
+	if (!preg_match('/^(DROP TABLE IF EXISTS|CREATE TABLE|INSERT INTO) `([^`]+)`/', $line, $m)) return $line; // SET …
+	$tmp  = wpch_table_name(WPCH_TMP_PREFIX, $m[2]);
+	$rest = substr($line, strlen($m[0]));
+	if ($m[1] === 'INSERT INTO') return "INSERT IGNORE INTO `$tmp`$rest";
+	if ($m[1] === 'DROP TABLE IF EXISTS') return "DROP TABLE IF EXISTS `$tmp`$rest";
+	if (!in_array($m[2], $tables, true)) $tables[] = $m[2];
+	// constraint names are unique per database, and the live table has these: let MySQL name the copy's
+	$rest = preg_replace('/CONSTRAINT `[^`]*` /', '', $rest);
+	$rest = preg_replace_callback('/REFERENCES `([^`]+)`/', fn($r) => 'REFERENCES `' . wpch_table_name(WPCH_TMP_PREFIX, $r[1]) . '`', $rest);
+	return "CREATE TABLE `$tmp`$rest";
+}
+
+// about 3 seconds of an export file from $s['off']; true at its end
+function wpch_import_some(array &$s, $file) {
+	$fh = fopen($file, 'rb');
+	if (!$fh) throw new Exception('Cannot read the database export');
+	fseek($fh, $s['off'] ?? 0);
+	wpch_db_query('SET FOREIGN_KEY_CHECKS=0');
+	$tables = $s['tables'] ?? [];
+	$until  = wpch_slice();
+	$end    = false;
+	while (microtime(true) < $until) {
+		$line = fgets($fh);
+		if ($line === false) {
+			$end = true;
+			break;
+		}
+		$line = rtrim($line, "\r\n");
+		if ($line !== '') wpch_db_query(wpch_import_line($line, $tables));
+	}
+	$s['off'] = ftell($fh);
+	$s['tables'] = $tables;
+	fclose($fh);
+	return $end;
+}
+
+// Our own options stay as they are now through a database restore: the hub connection (it may have been re-paired
+// since the backup), the activity log, and the running job.
+const WPCH_KEEP_OPTIONS = [WPCH_OPT, 'wpch_log', 'wpch_lock', 'wpch_job', 'wpch_seen'];
+
+function wpch_keep_options() {
+	global $wpdb;
+	$keep = [];
+	foreach (WPCH_KEEP_OPTIONS as $o) $keep[$o] = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $o));
+	return $keep;
+}
+
+function wpch_put_kept_options(array $keep) {
+	global $wpdb;
+	wp_cache_flush();
+	foreach ($keep as $o => $raw) {
+		if ($raw === null) wpch_delete_option($o);
+		else $wpdb->query($wpdb->prepare("INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)", $o, $raw));
+		wpch_flush_option_cache($o);
+	}
+}
+
+// the restored copies take the live tables' places in one statement; the live ones become wpcho_…
+function wpch_db_swap(array &$s) {
+	global $wpdb;
+	$keep  = wpch_keep_options();
+	$live  = array_flip(wpch_db_tables($wpdb->base_prefix));
+	$had   = [];
+	$pairs = [];
+	foreach ($s['tables'] as $t) {
+		if (isset($live[$t])) {
+			$pairs[] = "`$t` TO `" . wpch_table_name(WPCH_OLD_PREFIX, $t) . '`';
+			$had[] = $t;
+		}
+	}
+	foreach ($s['tables'] as $t) $pairs[] = '`' . wpch_table_name(WPCH_TMP_PREFIX, $t) . "` TO `$t`";
+	wpch_drop_tables(WPCH_OLD_PREFIX);
+	if ($pairs) wpch_db_query('RENAME TABLE ' . implode(', ', $pairs));
+	wpch_put_kept_options($keep);
+	$s['swapped'] = $had;
+}
+
+// and back: the live tables before the swap return, the restored ones go
+function wpch_db_unswap(array $s) {
+	$keep  = wpch_keep_options();
+	$pairs = [];
+	foreach ($s['tables'] as $t) $pairs[] = "`$t` TO `" . wpch_table_name(WPCH_TMP_PREFIX, $t) . '`';
+	foreach ($s['swapped'] as $t) $pairs[] = '`' . wpch_table_name(WPCH_OLD_PREFIX, $t) . "` TO `$t`";
+	if ($pairs) wpch_db_query('RENAME TABLE ' . implode(', ', $pairs));
+	wpch_drop_tables(WPCH_TMP_PREFIX);
+	wpch_put_kept_options($keep);
+}
+
+/* ---------- Zips ---------- */
+
+// $items: [absolute path, name in the zip]; false = none of them exist any more. A file deleted between listing and
+// zipping makes libzip fail the whole zip, so it tries once more without the missing ones.
+function wpch_zip_files($zipfile, array $items) {
+	for ($try = 1; ; $try++) {
+		$zip = new ZipArchive();
+		if ($zip->open($zipfile, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) throw new Exception('Cannot create a backup zip (is the disk full?)');
+		foreach ($items as [$path, $name]) {
+			if (!is_file($path) || !is_readable($path)) continue;
+			$zip->addFile($path, $name);
+			if (preg_match(WPCH_STORE_EXT, $name)) $zip->setCompressionName($name, ZipArchive::CM_STORE);
+		}
+		$empty = $zip->numFiles === 0;
+		if ($zip->close() && !$empty) return true;
+		@unlink($zipfile);
+		if ($empty) return false;
+		if ($try >= 2) throw new Exception('Writing backup zip failed (is the disk full?)');
+	}
+}
+
+// One piece of a volume to the hub (Cloudflare caps a request at 100 MB), which writes it to the backup storage.
+// $u = the one-time upload ticket from the backup command.
+function wpch_put_piece(array &$s, $file, $offset, $len, $part) {
+	$u  = $s['args']['upload'];
+	$c  = wpch_conn();
+	$fh = fopen($file, 'rb');
+	fseek($fh, $offset);
+	$ch = curl_init(add_query_arg(['name' => $u['name'], 'part' => $part, 'exp' => $u['exp'], 'tok' => $u['tok']], $u['url']));
+	curl_setopt_array($ch, [
+		CURLOPT_UPLOAD         => true, // PUT, streamed from disk
+		CURLOPT_INFILE         => $fh,
+		CURLOPT_INFILESIZE     => $len,
+		CURLOPT_RETURNTRANSFER => true,
+		CURLOPT_TIMEOUT        => 600,
+		CURLOPT_HTTPHEADER     => ['Content-Type: application/octet-stream', 'x-wpch-site: ' . $c['id']],
+	]);
+	$res  = curl_exec($ch);
+	$code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+	$err  = curl_error($ch);
+	if (PHP_VERSION_ID < 80000) curl_close($ch); // a no-op since PHP 8.0, deprecated in 8.5
+	fclose($fh);
+	if ($code !== 201) wpch_retry_later($s, "Upload of backup piece $part failed (HTTP $code): " . ($err ?: substr((string) $res, 0, 300)));
+}
+
+/* ---------- Backup ----------
+   start → dump (database chunks) → list (files) → pack ⇄ upload (one volume at a time) → report
+   → with updates: prepare → snapshot → install → (rollback if the site broke) */
+
+function wpch_backup_pct(array $s) {
+	if ($s['stage'] === 'dump') return 10 * $s['db']['t'] / max(1, count($s['db']['tables']));
+	if ($s['stage'] === 'list') return 10;
+	return 10 + 90 * min(1, $s['done'] / max(1, $s['total']));
+}
+
+function wpch_backup_start(array &$s) {
+	$args    = $s['args'];
+	$only    = isset($args['only']) ? array_map('strval', (array) $args['only']) : null;
+	$updates = wpch_status()['updates'];
+	// nightly / "update everything" runs leave premium updates alone
+	if ($only === null) $only = array_column(array_filter($updates, fn($u) => empty($u['premium'])), 'id');
+	$update = !empty($args['update']) && array_intersect(array_column($updates, 'id'), $only);
+	// rolling back after an update needs the database; files are snapshotted separately
+	$scope = $update ? 'both' : (in_array($args['scope'] ?? '', ['db', 'files'], true) ? $args['scope'] : 'both');
+	$s += ['only' => array_values($only), 'update' => (bool) $update, 'scope' => $scope, 'volumes' => [], 'part' => 1, 'size' => 0, 'chunks' => 0, 'packed' => 0, 'done' => 0, 'total' => 0, 'listpos' => 0];
+	if ($scope === 'files') {
+		$s['stage'] = 'list';
+		return;
+	}
+	global $wpdb;
+	$s['db'] = ['tables' => wpch_db_tables($wpdb->base_prefix), 't' => 0];
+	$s['stage'] = 'dump';
+}
+
+function wpch_backup_dump(array &$s) {
+	$db = $s['db'];
+	if ($db['t'] < count($db['tables'])) {
+		wpch_progress('Exporting the database', wpch_backup_pct($s));
+		wpch_dump_some($s, $db);
+		$s['db'] = $db;
+		return;
+	}
+	clearstatcache();
+	$s['chunks'] = (int) ($db['chunk'] ?? 0);
+	for ($c = 1; $c <= $s['chunks']; $c++) $s['total'] += (int) filesize(wpch_sql_file($s, $c));
+	unset($s['db']);
+	$s['stage'] = $s['scope'] === 'db' ? 'pack' : 'list';
+}
+
+// The files to back up, into files.txt (paths from the WordPress folder), a few seconds at a time; the folders still
+// to look into are kept in the job.
+function wpch_backup_list(array &$s) {
+	$w  = $s['walk'] ?? ['dirs' => [''], 'bytes' => 0, 'files' => 0];
+	$fh = fopen(wpch_job_path($s, 'files.txt'), 'cb');
+	ftruncate($fh, $w['bytes']);
+	fseek($fh, 0, SEEK_END);
+	$root  = rtrim(ABSPATH, '/');
+	$total = $s['total'];
+	$until = wpch_slice();
+	wpch_progress("Listing files ({$w['files']} so far)", 10);
+	while ($w['dirs'] && microtime(true) < $until) {
+		$rel   = array_pop($w['dirs']);
+		$names = @scandir($rel === '' ? $root : "$root/$rel");
+		if ($names === false) continue;
+		$buf = '';
+		foreach ($names as $name) {
+			if ($name === '.' || $name === '..' || strpbrk($name, "\r\n") !== false) continue;
+			$r    = $rel === '' ? $name : "$rel/$name";
+			$path = "$root/$r";
+			if (is_dir($path)) {
+				if (!is_link($path) && !preg_match(WPCH_SKIP, "$path/")) $w['dirs'][] = $r;
+			} elseif (is_file($path) && !preg_match(WPCH_SKIP, $path)) {
+				$buf .= "$r\n";
+				$w['files']++;
+				$total += (int) @filesize($path);
+			}
+		}
+		fwrite($fh, $buf);
+	}
+	fflush($fh);
+	$w['bytes'] = ftell($fh);
+	fclose($fh);
+	$s['total'] = $total;
+	if ($w['dirs']) {
+		$s['walk'] = $w;
+		return;
+	}
+	unset($s['walk']);
+	$s['stage'] = 'pack';
+}
+
+// the next volume: a database chunk, or the next batch of files
+function wpch_backup_pack(array &$s) {
+	wpch_need(25); // compressing a volume can't be split
+	$zipfile = wpch_job_path($s, 'vol.zip');
+	if ($s['packed'] < $s['chunks']) {
+		$c   = $s['packed'] + 1;
+		$sql = wpch_sql_file($s, $c);
+		$in  = (int) filesize($sql);
+		wpch_progress("Compressing the database ($c of {$s['chunks']})", wpch_backup_pct($s));
+		if (!wpch_zip_files($zipfile, [[$sql, 'wpch-db.sql']])) throw new Exception("Database export part $c is missing");
+		if (!$s['update']) @unlink($sql); // kept until the updates are done, for rolling them back
+		$s['packed'] = $c;
+	} else {
+		if ($s['scope'] === 'db') {
+			$s['stage'] = 'report';
+			return;
+		}
+		$fh = fopen(wpch_job_path($s, 'files.txt'), 'rb');
+		fseek($fh, $s['listpos']);
+		$items = [];
+		$in = 0;
+		while ($in < WPCH_VOLUME_BYTES && count($items) < 5000 && ($line = fgets($fh)) !== false) {
+			$rel  = rtrim($line, "\n");
+			$path = ABSPATH . $rel;
+			if (!is_file($path)) continue; // deleted since it was listed
+			$items[] = [$path, $rel];
+			$in += (int) filesize($path);
+		}
+		$pos = ftell($fh);
+		fclose($fh);
+		if (!$items) {
+			$s['stage'] = 'report';
+			return;
+		}
+		wpch_progress('Compressing files', wpch_backup_pct($s));
+		$made = wpch_zip_files($zipfile, $items);
+		$s['listpos'] = $pos;
+		if (!$made) return;
+	}
+	$s['done'] += $in;
+	$s['pending'] = ['size' => (int) filesize($zipfile), 'off' => 0, 'first' => $s['part']];
+	$s['stage'] = 'upload';
+}
+
+function wpch_backup_upload(array &$s) {
+	wpch_need(20);
+	$p    = $s['pending'];
+	$file = wpch_job_path($s, 'vol.zip');
+	$len  = min(WPCH_PIECE_BYTES, $p['size'] - $p['off']);
+	wpch_progress('Uploading', wpch_backup_pct($s));
+	wpch_put_piece($s, $file, $p['off'], $len, $s['part']);
+	$p['off'] += $len;
+	if ($p['off'] < $p['size']) {
+		$s['pending'] = $p;
+		$s['part']++;
+		return;
+	}
+	$s['volumes'][] = ['first' => $p['first'], 'last' => $s['part'], 'size' => $p['size']];
+	$s['size'] += $p['size'];
+	$s['part']++;
+	@unlink($file);
+	unset($s['pending']);
+	$s['stage'] = 'pack';
+}
+
+function wpch_backup_report(array &$s) {
+	if (!$s['volumes']) throw new Exception('Nothing to back up: no database tables or files found');
+	$a    = $s['args'];
+	$data = ['key' => 'sb:' . $a['upload']['name'], 'parts' => $s['part'] - 1, 'volumes' => $s['volumes'], 'name' => $a['name'] ?? '', 'size' => $s['size'], 'update' => $s['update'], 'scope' => $s['scope']];
+	for ($try = 1; !wpch_report('backup', true, $data) && $try < 3; $try++) sleep(5);
+	$s['stage'] = $s['update'] ? 'prepare' : 'done';
+}
+
+/* ---------- Updates, after their backup ----------
+   One plugin, theme or WordPress itself at a time, each after a local copy of the folder it replaces. The site is
+   checked after each in the same request: an update that breaks the site has its folder put back straight away, while
+   the site can still run the next step, and then the rest is rolled back (files from the copies, the database from
+   the export made for the backup). */
+
+function wpch_update_paths($type, $id) {
+	if ($type === 'plugin') return [WP_PLUGIN_DIR . '/' . (dirname($id) === '.' ? $id : dirname($id))];
+	if ($type === 'theme') return [get_theme_root($id) . '/' . $id];
+	return array_merge([ABSPATH . 'wp-admin', ABSPATH . 'wp-includes'], array_filter((array) glob(ABSPATH . '*.php'), fn($f) => basename($f) !== 'wp-config.php'));
+}
+
+function wpch_backup_prepare(array &$s) {
+	wpch_admin_includes();
+	$s['kind'] = 'update';
+	$only  = $s['only'];
+	$pick  = fn($ids) => array_values(array_intersect($ids, $only));
+	$items = [];
+	foreach ($pick(array_keys(get_plugin_updates())) as $id) $items[] = ['plugin', $id];
+	foreach ($pick(array_keys(get_theme_updates())) as $id) $items[] = ['theme', $id];
+	$core = get_core_updates();
+	if ($core && $core[0]->response === 'upgrade' && $pick(['core'])) $items[] = ['core', 'core'];
+	$s += ['items' => $items, 'snaps' => 0, 'i' => 0, 'res' => ['updated' => [], 'failed' => [], 'errors' => []]];
+	$s['stage'] = 'snapshot';
+}
+
+function wpch_snap_file(array $s, $n) {
+	return wpch_job_path($s, sprintf('snap-%04d.zip', $n));
+}
+
+function wpch_backup_snapshot(array &$s) {
+	if ($s['snaps'] >= count($s['items'])) {
+		$s['stage'] = 'install';
+		return;
+	}
+	wpch_need(25);
+	wpch_phase(50, 100);
+	wpch_progress('Saving a copy of what the updates replace', 0);
+	[$type, $id] = $s['items'][$s['snaps']];
+	$items = [];
+	foreach (wpch_update_paths($type, $id) as $path) {
+		if (strpos($path, ABSPATH) !== 0) continue;
+		if (is_file($path)) $items[] = [$path, substr($path, strlen(ABSPATH))];
+		else foreach (wpch_files($path) as $f) $items[] = [$f, substr($f, strlen(ABSPATH))];
+	}
+	if ($items) wpch_zip_files(wpch_snap_file($s, $s['snaps'] + 1), $items);
+	$s['snaps']++;
+}
+
+// puts item $n's folder back from its copy; plugin and theme folders are emptied first (files the update added go)
+function wpch_unsnap(array $s, $n) {
+	[$type, $id] = $s['items'][$n - 1];
+	$file = wpch_snap_file($s, $n);
+	if (!file_exists($file)) return;
+	if ($type !== 'core') foreach (wpch_update_paths($type, $id) as $path) wpch_rmdir($path);
 	$zip = new ZipArchive();
-	if ($zip->open($zipfile) !== true) throw new Exception('Cannot open backup zip');
-
-	// Database first (files-only backups have none), with a safety dump so a failed import doesn't leave a half-restored DB
-	if ($zip->locateName('wpch-db.sql') !== false) {
-		wpch_progress('Restoring the database', 0);
-		wpch_restore_db($zipfile);
-	}
-
-	$names = [];
-	for ($i = 0; $i < $zip->numFiles; $i++) {
-		$n = $zip->getNameIndex($i);
-		if ($n !== 'wpch-db.sql' && strpos($n, '..') === false) $names[] = $n;
-	}
-	// shortcut: overwrites files but doesn't delete ones added after the backup (e.g. new plugin files)
-	// in batches, so the hub can show how far it got; db-only backup: nothing to extract
-	foreach (array_chunk($names, 500) as $i => $batch) {
-		wpch_progress('Restoring files', 40 + 60 * $i * 500 / max(1, count($names)));
-		if (!$zip->extractTo(ABSPATH, $batch)) throw new Exception('Extracting files failed');
-	}
+	if ($zip->open($file) !== true || !$zip->extractTo(ABSPATH)) throw new Exception("Putting back $id failed");
 	$zip->close();
+	@unlink($file);
 	if (function_exists('opcache_reset')) opcache_reset();
 }
 
-function wpch_health_problem() {
+function wpch_rmdir($path) {
+	if (is_link($path) || is_file($path)) return @unlink($path);
+	if (!is_dir($path)) return;
+	foreach ((array) scandir($path) as $name) if ($name !== '.' && $name !== '..') wpch_rmdir("$path/$name");
+	@rmdir($path);
+}
+
+function wpch_backup_install(array &$s) {
+	if ($s['i'] >= count($s['items'])) {
+		wpch_report('update', true, $s['res'] + ['rolled_back' => false]);
+		$s['stage'] = 'done';
+		return;
+	}
+	wpch_need(40);
+	wpch_admin_includes();
+	wpch_phase(50, 100);
+	[$type, $id] = $s['items'][$s['i']];
+	$s['i']++;
+	wpch_progress('Updating ' . ($type === 'core' ? 'WordPress' : $id), 100 * ($s['i'] - 1) / count($s['items']));
+	$skin = new Automatic_Upgrader_Skin();
+	if ($type === 'plugin') $results = (new Plugin_Upgrader($skin))->bulk_upgrade([$id]);
+	elseif ($type === 'theme') $results = (new Theme_Upgrader($skin))->bulk_upgrade([$id]);
+	else $results = ['core' => (new Core_Upgrader($skin))->upgrade(get_core_updates()[0])];
+	foreach ((array) $results as $item => $r) {
+		if ($r && !is_wp_error($r)) {
+			$s['res']['updated'][] = $item;
+			continue;
+		}
+		$s['res']['failed'][] = $item;
+		$s['res']['errors'][$item] = is_wp_error($r) ? wpch_update_error($r) : (wpch_last_error($skin) ?: 'WordPress gave no reason');
+	}
+	if ($problem = wpch_health_problem(15)) {
+		wpch_unsnap($s, $s['i']); // now, while this request still runs: the next step needs a site that loads
+		$s['reason'] = $problem;
+		$s['stage'] = 'rollback';
+	}
+}
+
+function wpch_backup_failed(array &$s, Throwable $e) {
+	if ($s['stage'] !== 'install') return false;
+	try {
+		wpch_unsnap($s, $s['i']);
+	} catch (Throwable $t) {
+	}
+	$s['error'] = $e->getMessage();
+	$s['stage'] = 'rollback';
+	return true;
+}
+
+// the other updated folders back from their copies, then the database from the backup's export
+function wpch_backup_rollback(array &$s) {
+	wpch_phase(0, 100);
+	wpch_progress('Rolling back the updates: ' . ($s['reason'] ?? $s['error']), null);
+	for ($n = $s['i']; $n >= 1; $n--) {
+		if (!file_exists(wpch_snap_file($s, $n))) continue;
+		wpch_need(25);
+		wpch_unsnap($s, $n);
+		return;
+	}
+	$s += ['r' => 1, 'off' => 0, 'tables' => []];
+	if ($s['r'] <= $s['chunks']) {
+		if (wpch_import_some($s, wpch_sql_file($s, $s['r']))) {
+			$s['r']++;
+			$s['off'] = 0;
+		}
+		return;
+	}
+	if (!isset($s['swapped'])) {
+		wpch_db_swap($s);
+		return;
+	}
+	wpch_drop_tables(WPCH_OLD_PREFIX);
+	if (isset($s['reason'])) wpch_report('update', true, $s['res'] + ['rolled_back' => true, 'reason' => $s['reason']]);
+	else wpch_report('update', false, ['error' => $s['error'] . ' (site rolled back)']);
+	$s['stage'] = 'done';
+}
+
+/* ---------- Restore ----------
+   start (check the site) → per volume: download → sql → import (into wpchr_ copies) → files (each batch after a local
+   safety copy of the files it replaces) → finish (swap the tables in) → check → done, or undo: the old tables and the
+   safety copies go back. A site that was already broken gets no safety copies (nothing good to go back to). */
+
+function wpch_restore_pct(array $s) {
+	return 90 * min(1, $s['v'] / max(1, $s['n']));
+}
+
+function wpch_restore_start(array &$s) {
+	wpch_need(40);
+	$s += ['key' => (string) $s['args']['key'], 'n' => max(0, (int) ($s['args']['volumes'] ?? 0)), 'v' => 0, 'tables' => [], 'safe' => 0];
+	wpch_drop_tables(WPCH_TMP_PREFIX);
+	wpch_drop_tables(WPCH_OLD_PREFIX);
+	wpch_progress('Checking the site before restoring', 0);
+	$s['before'] = wpch_health_problem();
+	$s['safety'] = !$s['before'];
+	$s['stage'] = 'download';
+}
+
+// one volume (n = 0: a backup from before volumes, downloaded whole), streamed from the backup storage through the
+// hub; signed like reports, with the backup key as the signed body
+function wpch_restore_download(array &$s) {
+	wpch_need(30);
+	$file = wpch_job_path($s, 'vol.zip');
+	$c    = wpch_conn();
+	$ts   = (string) time();
+	wpch_progress($s['n'] > 1 ? sprintf('Downloading part %d of %d', $s['v'] + 1, $s['n']) : 'Downloading the backup', wpch_restore_pct($s));
+	$r = wp_remote_get(rtrim($c['hub'], '/') . '/api/backup?file=' . rawurlencode($s['key']) . ($s['n'] ? '&vol=' . $s['v'] : ''), [
+		'stream' => true, 'filename' => $file, 'timeout' => 3600,
+		'headers' => ['x-wpch-site' => $c['id'], 'x-wpch-ts' => $ts, 'x-wpch-sig' => wpch_sign($c['secret'], $ts, $s['key'])],
+	]);
+	$code = is_wp_error($r) ? 0 : (int) wp_remote_retrieve_response_code($r);
+	if ($code === 404 || $code === 401) throw new Exception("Backup download failed: HTTP $code");
+	if ($code !== 200) wpch_retry_later($s, 'Backup download failed: ' . (is_wp_error($r) ? $r->get_error_message() : "HTTP $code"));
+	$zip = new ZipArchive();
+	if ($zip->open($file) !== true) wpch_retry_later($s, 'Cannot open the downloaded backup zip');
+	$s['vol'] = ['sql' => $zip->locateName('wpch-db.sql') !== false, 'i' => 0, 'count' => $zip->numFiles];
+	$zip->close();
+	$s['stage'] = $s['vol']['sql'] ? 'sql' : 'files';
+}
+
+function wpch_restore_sql(array &$s) {
+	wpch_need(20);
+	if (!copy('zip://' . wpch_job_path($s, 'vol.zip') . '#wpch-db.sql', wpch_job_path($s, 'restore.sql'))) throw new Exception('Cannot read the database export from the backup');
+	$s['off'] = 0;
+	$s['stage'] = 'import';
+}
+
+function wpch_restore_import(array &$s) {
+	wpch_progress('Restoring the database', wpch_restore_pct($s));
+	if (!wpch_import_some($s, wpch_job_path($s, 'restore.sql'))) return;
+	@unlink(wpch_job_path($s, 'restore.sql'));
+	unset($s['off']);
+	$s['stage'] = 'files';
+}
+
+// before a batch is extracted: a zip of the files it will overwrite, as they are now, and a list of the ones it will add
+function wpch_safety_copy(array &$s, array $names) {
+	$items = [];
+	$added = '';
+	foreach ($names as $n) {
+		if (substr($n, -1) === '/') continue;
+		if (is_file(ABSPATH . $n)) $items[] = [ABSPATH . $n, $n];
+		else $added .= "$n\n";
+	}
+	$k = $s['safe'] + 1;
+	if ($items) wpch_zip_files(wpch_job_path($s, sprintf('safe-%04d.zip', $k)), $items);
+	if ($added !== '' && file_put_contents(wpch_job_path($s, sprintf('safe-%04d.txt', $k)), $added) === false) throw new Exception('Cannot write the safety copy (is the disk full?)');
+	$s['safe'] = $k;
+}
+
+function wpch_restore_files(array &$s) {
+	wpch_need(25);
+	$vol = $s['vol'];
+	$zip = new ZipArchive();
+	if ($zip->open(wpch_job_path($s, 'vol.zip')) !== true) throw new Exception('Cannot open backup zip');
+	// never this plugin: the restore's next steps need this version of it
+	$mine  = substr(plugin_dir_path(__FILE__), strlen(ABSPATH));
+	$names = [];
+	$bytes = 0;
+	$i     = $vol['i'];
+	while ($i < $vol['count'] && $bytes < WPCH_VOLUME_BYTES / 2 && count($names) < 2000) {
+		$st = $zip->statIndex($i++);
+		$n  = $st['name'];
+		if ($n === 'wpch-db.sql' || strpos($n, '..') !== false || $n[0] === '/' || ($mine !== '' && strpos($n, $mine) === 0)) continue;
+		$names[] = $n;
+		$bytes += $st['size'];
+	}
+	if ($names && $s['tables'] && !isset($s['swapped'])) { // the database first, once all its parts are loaded
+		$zip->close();
+		wpch_db_swap($s);
+		$s['changed'] = true;
+		return;
+	}
+	if ($names) {
+		wpch_progress('Restoring files', wpch_restore_pct($s) + 90 / max(1, $s['n']) * $i / max(1, $vol['count']));
+		if ($s['safety']) wpch_safety_copy($s, $names);
+		$s['changed'] = true;
+		if (!$zip->extractTo(ABSPATH, $names)) throw new Exception('Extracting files failed');
+	}
+	$zip->close();
+	$s['vol']['i'] = $i;
+	if ($i < $vol['count']) return;
+	@unlink(wpch_job_path($s, 'vol.zip'));
+	unset($s['vol']);
+	$s['v']++;
+	$s['stage'] = $s['v'] < max(1, $s['n']) ? 'download' : 'finish';
+}
+
+function wpch_restore_finish(array &$s) {
+	if ($s['tables'] && !isset($s['swapped'])) {
+		wpch_db_swap($s);
+		$s['changed'] = true;
+		return;
+	}
+	if (function_exists('opcache_reset')) opcache_reset();
+	$s['stage'] = 'check';
+}
+
+function wpch_restore_check(array &$s) {
+	wpch_need(45);
+	wpch_progress('Checking the restored site works', 92);
+	$key    = $s['key'];
+	$before = $s['before'];
+	$after  = wpch_health_problem();
+	if ($after && $s['safety']) {
+		$s['undo_report'] = ['key' => $key, 'rolled_back' => true, 'reason' => $after, 'error' => "The restored site didn't work ($after), so it was put back as it was before the restore."];
+		$s['stage'] = 'undo';
+		return;
+	}
+	wpch_drop_tables(WPCH_OLD_PREFIX);
+	if ($after && strpos($after, 'unreachable') !== false && $after === $before) {
+		// the site can't reach itself (some hosts block it): restored, but neither check could run
+		wpch_report('restore', true, ['key' => $key, 'checked' => false, 'note' => "Couldn't check the site afterwards: $after"]);
+	} elseif ($after) {
+		wpch_report('restore', false, ['key' => $key, 'restored' => true, 'error' => "Restored, but the site still doesn't work: $after. It wasn't working before the restore either ($before)."]);
+	} else {
+		wpch_report('restore', true, ['key' => $key, 'checked' => true, 'was_broken' => (bool) $before]);
+	}
+	$s['stage'] = 'done';
+}
+
+function wpch_restore_failed(array &$s, Throwable $e) {
+	if ($s['stage'] === 'undo' || empty($s['changed']) || !$s['safety']) return false;
+	$s['undo_report'] = ['key' => $s['key'], 'error' => $e->getMessage() . ' (site put back as it was)'];
+	$s['stage'] = 'undo';
+	return true;
+}
+
+// the tables from before, then the safety copies, newest first
+function wpch_restore_undo(array &$s) {
+	wpch_progress('Putting the site back as it was', null);
+	if (isset($s['swapped'])) {
+		wpch_db_unswap($s);
+		unset($s['swapped']);
+		$s['tables'] = [];
+		return;
+	}
+	if ($s['safe'] > 0) {
+		wpch_need(25);
+		$zipfile = wpch_job_path($s, sprintf('safe-%04d.zip', $s['safe']));
+		$added   = wpch_job_path($s, sprintf('safe-%04d.txt', $s['safe']));
+		if (file_exists($added)) {
+			foreach (file($added, FILE_IGNORE_NEW_LINES) as $n) @unlink(ABSPATH . $n);
+			@unlink($added);
+		}
+		if (file_exists($zipfile)) {
+			$zip = new ZipArchive();
+			if ($zip->open($zipfile) !== true || !$zip->extractTo(ABSPATH)) throw new Exception('Putting files back failed');
+			$zip->close();
+			@unlink($zipfile);
+		}
+		$s['safe']--;
+		return;
+	}
+	if (function_exists('opcache_reset')) opcache_reset();
+	wpch_drop_tables(WPCH_TMP_PREFIX);
+	wpch_report('restore', false, $s['undo_report']);
+	$s['stage'] = 'done';
+}
+
+function wpch_health_problem($timeout = 30) {
 	foreach ([home_url('/'), wp_login_url()] as $url) {
-		$r = wp_remote_get(add_query_arg('wpch_health', time(), $url), ['timeout' => 30, 'sslverify' => false]);
+		$r = wp_remote_get(add_query_arg('wpch_health', time(), $url), ['timeout' => $timeout, 'sslverify' => false]);
 		if (is_wp_error($r)) return "$url unreachable: " . $r->get_error_message();
 		$code = wp_remote_retrieve_response_code($r);
 		if ($code >= 500) return "$url returned HTTP $code";
 		if (stripos(wp_remote_retrieve_body($r), 'critical error') !== false) return "$url shows a critical error";
 	}
 	return null;
-}
-
-// $only: update ids to install (null = everything pending)
-function wpch_update($zipfile, $only = null) {
-	$pick    = function ($ids) use ($only) { return $only === null ? $ids : array_values(array_intersect($ids, $only)); };
-	$skin    = new Automatic_Upgrader_Skin();
-	$updated = [];
-	$failed  = [];
-	$errors  = []; // id => why it failed
-	$collect = function ($results) use (&$updated, &$failed, &$errors, $skin) {
-		foreach ((array) $results as $item => $r) {
-			if ($r && !is_wp_error($r)) { $updated[] = $item; continue; }
-			$failed[] = $item;
-			$errors[$item] = is_wp_error($r) ? wpch_update_error($r) : (wpch_last_error($skin) ?: 'WordPress gave no reason');
-		}
-	};
-	if ($plugins = $pick(array_keys(get_plugin_updates()))) {
-		wpch_progress('Updating ' . count($plugins) . ' plugins', 0);
-		$collect((new Plugin_Upgrader($skin))->bulk_upgrade($plugins));
-	}
-	if ($themes = $pick(array_keys(get_theme_updates()))) {
-		wpch_progress('Updating ' . count($themes) . ' themes', 60);
-		$collect((new Theme_Upgrader($skin))->bulk_upgrade($themes));
-	}
-	$core = get_core_updates();
-	if ($core && $core[0]->response === 'upgrade' && $pick(['core'])) {
-		wpch_progress('Updating WordPress', 75);
-		$collect(['core' => (new Core_Upgrader($skin))->upgrade($core[0])]);
-	}
-
-	wpch_progress('Checking the site still works', 90);
-	if ($problem = wpch_health_problem()) {
-		wpch_phase(0, 100);
-		wpch_progress('Rolling back: ' . $problem, null);
-		wpch_restore_zip($zipfile);
-		return ['updated' => $updated, 'failed' => $failed, 'errors' => $errors, 'rolled_back' => true, 'reason' => $problem];
-	}
-	return ['updated' => $updated, 'failed' => $failed, 'errors' => $errors, 'rolled_back' => false];
 }
 
 function wpch_update_error(WP_Error $e) {
@@ -1079,103 +1750,52 @@ function wpch_last_error($skin) {
 	return '';
 }
 
-function wpch_backup($args) {
-	$only = isset($args['only']) ? array_map('strval', (array) $args['only']) : null;
-	$updates = wpch_status()['updates'];
-	// nightly / "update everything" runs leave premium updates alone
-	if ($only === null) $only = array_column(array_filter($updates, fn($u) => empty($u['premium'])), 'id');
-	$will_update = !empty($args['update']) && array_intersect(array_column($updates, 'id'), $only);
-	// rollback after an update needs both database and files
-	$scope = $will_update ? 'both' : (in_array($args['scope'] ?? '', ['db', 'files'], true) ? $args['scope'] : 'both');
-	wpch_phase(0, $will_update ? 50 : 100);
-	$zip = wpch_make_backup($scope);
-	try {
-		$stored = wpch_store($zip, $args['upload']);
-		if ($will_update) wpch_phase(50, 100);
-		wpch_report('backup', true, $stored + ['name' => $args['name'] ?? '', 'size' => filesize($zip), 'update' => (bool) $will_update, 'scope' => $scope]);
-		if ($will_update) {
-			try {
-				wpch_report('update', true, wpch_update($zip, $only));
-			} catch (Throwable $e) {
-				wpch_restore_zip($zip); // updates half-applied: put the site back
-				wpch_report('update', false, ['error' => $e->getMessage() . ' (site rolled back)']);
-			}
-		}
-	} finally {
-		@unlink($zip);
-	}
+// Our temp files: backup zips, SQL dumps, and libzip's half-written "<name>.zip.XXXXXX" from a zip that never finished
+// closing. Not .htaccess (glob skips dotfiles) or index.php, which keep the folder closed to the web.
+function wpch_tmp_files() {
+	return array_values(array_filter((array) glob(WPCH_DIR . '/*'), fn($f) => is_file($f) && basename($f) !== 'index.php'));
 }
 
-/* Restore: download the backup, check the site, make a local safety copy of what the restore will replace, restore,
-   then check the site again (homepage and login page load, no "critical error"). If the site worked before and doesn't
-   after, the safety copy goes back and the restore is reported as failed. A site that was already broken gets no safety
-   copy (there's nothing good to go back to) and is only checked afterwards. */
-function wpch_restore($args) {
-	$zip    = wpch_tmp('zip');
-	$safety = null;
-	$key    = (string) $args['key'];
-	try {
-		// streamed from the backup storage through the hub; signed like reports (signed body = backup key)
-		$c  = wpch_conn();
-		$ts = (string) time();
-		wpch_phase(0, 30);
-		wpch_progress('Downloading the backup', 0);
-		$r  = wp_remote_get(rtrim($c['hub'], '/') . '/api/backup?file=' . rawurlencode($key), [
-			'stream' => true, 'filename' => $zip, 'timeout' => 3600,
-			'headers' => ['x-wpch-site' => $c['id'], 'x-wpch-ts' => $ts, 'x-wpch-sig' => wpch_sign($c['secret'], $ts, $key)],
-		]);
-		if (is_wp_error($r) || wp_remote_retrieve_response_code($r) !== 200) {
-			throw new Exception('Backup download failed: ' . (is_wp_error($r) ? $r->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code($r)));
-		}
-
-		wpch_phase(30, 60);
-		wpch_progress('Checking the site before restoring', 0);
-		$before = wpch_health_problem();
-		if (!$before) {
-			wpch_progress('Making a safety copy of the site', 5);
-			try {
-				$safety = wpch_make_backup(wpch_zip_scope($zip));
-			} catch (Throwable $e) {
-				throw new Exception('Could not make a safety copy before restoring, so nothing was changed: ' . $e->getMessage());
-			}
-		}
-
-		wpch_phase(60, 90);
-		try {
-			wpch_restore_zip($zip);
-		} catch (Throwable $e) {
-			if (!$safety) throw $e;
-			wpch_progress('Restore failed: putting the site back', null);
-			wpch_restore_zip($safety);
-			throw new Exception($e->getMessage() . ' (site put back as it was)');
-		}
-
-		wpch_phase(90, 100);
-		wpch_progress('Checking the restored site works', 0);
-		$after = wpch_health_problem();
-		if ($after && $safety) {
-			wpch_progress('Putting the site back: ' . $after, null);
-			wpch_restore_zip($safety);
-			wpch_report('restore', false, ['key' => $key, 'rolled_back' => true, 'reason' => $after,
-				'error' => "The restored site didn't work ($after), so it was put back as it was before the restore."]);
-			return;
-		}
-		if ($after && strpos($after, 'unreachable') !== false && $after === $before) {
-			// the site can't reach itself (some hosts block it): restored, but neither check could run
-			wpch_report('restore', true, ['key' => $key, 'checked' => false, 'note' => "Couldn't check the site afterwards: $after"]);
-			return;
-		}
-		if ($after) {
-			wpch_report('restore', false, ['key' => $key, 'restored' => true,
-				'error' => "Restored, but the site still doesn't work: $after. It wasn't working before the restore either ($before)."]);
-			return;
-		}
-		wpch_report('restore', true, ['key' => $key, 'checked' => true, 'was_broken' => (bool) $before]);
-	} finally {
-		@unlink($zip);
-		if ($safety) @unlink($safety);
+// Deletes temp files older than $max_age seconds, except the running job's; returns the bytes freed. A job PHP never
+// finished (killed on a time or memory limit) skips its own cleanup, and those leftovers filled up sites' disks.
+function wpch_clean_tmp($max_age) {
+	$freed = 0;
+	$job   = wpch_job();
+	$mine  = $job ? WPCH_DIR . "/job-{$job['id']}-" : null;
+	foreach (wpch_tmp_files() as $f) {
+		if ($mine && strpos($f, $mine) === 0) continue;
+		if (time() - (int) @filemtime($f) < $max_age) continue;
+		$size = (int) @filesize($f);
+		if (@unlink($f)) $freed += $size;
 	}
+	return $freed;
 }
+
+// a backup, update or restore holds the lock, renewed at every save; 30 minutes without one and it counts as dead
+function wpch_job_running() {
+	$since = (int) wpch_option('wpch_lock');
+	return $since && time() - $since < 30 * MINUTE_IN_SECONDS;
+}
+
+// leftovers of jobs that died: everything when no job runs, else only what no live job can still be writing
+function wpch_clean_leftovers() {
+	return wpch_clean_tmp(wpch_job_running() ? 6 * HOUR_IN_SECONDS : 0);
+}
+
+// hourly, so leftovers go even when the hub doesn't check this site for a while; and a stalled job gets going again
+add_action('wpch_cleanup', function () {
+	wpch_job_watchdog();
+	wpch_clean_leftovers();
+});
+add_action('init', function () {
+	if (!wp_next_scheduled('wpch_cleanup')) wp_schedule_event(time() + HOUR_IN_SECONDS, 'hourly', 'wpch_cleanup');
+});
+register_deactivation_hook(__FILE__, function () {
+	wp_clear_scheduled_hook('wpch_cleanup');
+	wpch_delete_option('wpch_job');
+	wpch_delete_option('wpch_lock');
+	wpch_clean_tmp(0);
+});
 
 /* ---------- Self-update: install the connector zip the hub serves ---------- */
 
