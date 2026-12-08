@@ -1,11 +1,11 @@
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { currentUser, deleteBackupsInRange, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
+import { backupInitialFulls, currentUser, deleteBackupsInRange, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
 import { SubmitButton } from "@/app/buttons";
 import { Badge, bytes, Card, fmtDate, fmtDay, inputClass, Shell, Skeleton } from "@/app/ui";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { connection } from "next/server";
-import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getHosts, getSchedule, getSetting, nextRun, type Schedule, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
+import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getHosts, getSchedule, getSetting, nextRun, type Schedule, sitesWithoutFullBackup, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
 
 export const metadata = { title: "Settings · WP Control Hub" };
 
@@ -30,7 +30,7 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
   const env = getCloudflareContext().env as Env;
   const [sp, storage, inDashboard, schedule, retention, plan] = await Promise.all([searchParams, storageConfig(env), getSetting(env, STORAGE_KEY), getSchedule(env), getRetention(env), getBackupPlan(env)]);
   const { error, saved, tested } = sp;
-  const [stats, historyDays, history, hosts] = await Promise.all([storedBackupStats(env, retention), getHistoryDays(env), historyStats(env), getHosts(env)]);
+  const [stats, historyDays, history, hosts, noFull] = await Promise.all([storedBackupStats(env, retention), getHistoryDays(env), historyStats(env), getHosts(env), sitesWithoutFullBackup(env)]);
   // what's in use now; with nothing saved, prefill the address and username from wrangler.jsonc
   const url = storage?.url ?? env.STORAGEBOX_URL ?? "";
   const user = storage?.user ?? env.STORAGEBOX_USER ?? "";
@@ -130,6 +130,13 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
             The Storage Box holds <span className="font-medium text-zinc-900 dark:text-zinc-100">{stats.count} backups{stats.count > 0 && ` (${bytes(stats.size)})`}</span> of {stats.sites} sites.
             {retention && (stats.expired ? <> The next clean-up deletes <span className="font-medium text-zinc-900 dark:text-zinc-100">{stats.expired} ({bytes(stats.expiredSize)})</span>.</> : " Nothing to delete right now.")}
           </p>
+          {sp.initial && <p role="status" className="mb-4 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">Started full backups on {String(sp.initial)} sites. Big sites can take hours; Activity shows each as it finishes.</p>}
+          {noFull.length > 0 && !sp.initial && (
+            <form action={backupInitialFulls} className="mb-6 flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
+              <p><span className="font-semibold">{noFull.length} site{noFull.length > 1 ? "s have" : " has"} no initial full backup in the current format</span> (only older single-zip ones, or none). The next scheduled run makes one; or start them now, without updates.</p>
+              <SubmitButton variant="primary" confirm={`Start a full backup (database + files, no updates) on ${noFull.length} sites now?`}>Make full backups now</SubmitButton>
+            </form>
+          )}
           <form action={saveRetention} className="group/ret space-y-6">
             <div className="space-y-3">
               <h3 className="text-sm font-semibold">What the scheduled backups contain</h3>

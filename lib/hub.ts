@@ -775,12 +775,19 @@ export async function getBackupPlan(env: Env): Promise<BackupPlan> {
   };
 }
 
-// each site's newest full backup still on the storage
-async function lastFullBackups(env: Env) {
+// each site's newest full backup still on the storage, in volumes (connector 0.12+). Older single-zip full backups
+// don't count: a site with only those gets a full backup at the next run, and that one becomes its initial backup.
+export async function lastFullBackups(env: Env) {
   const { results } = await env.DB.prepare(
-    "SELECT site_id, max(created_at) t FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' AND coalesce(json_extract(data, '$.scope'), 'both') = 'both' GROUP BY site_id",
+    "SELECT site_id, max(created_at) t FROM reports WHERE type = 'backup' AND ok = 1 AND json_extract(data, '$.deleted') IS NULL AND json_extract(data, '$.key') LIKE 'sb:%' AND coalesce(json_extract(data, '$.scope'), 'both') = 'both' AND json_type(data, '$.volumes') = 'array' GROUP BY site_id",
   ).all<{ site_id: string; t: number }>();
   return new Map(results.map((r) => [r.site_id, r.t]));
+}
+
+// connected sites with no full backup in volumes yet: what "Make their initial full backups" starts
+export async function sitesWithoutFullBackup(env: Env) {
+  const [sites, latest, full] = await Promise.all([getSites(env), latestReports(env), lastFullBackups(env)]);
+  return sites.filter((s) => !full.has(s.id) && !notConnected(latest.get(`${s.id}:status`)));
 }
 
 // what a scheduled backup at `at` holds for a site whose newest full backup is from `lastFull` (dates in the schedule's zone)
@@ -843,7 +850,8 @@ export async function enqueueSends(env: Env, messages: SendMessage[]) {
 }
 
 /* ---------- Retention: which backups to delete from the storage ----------
-   Per site: the first full backup forever (initial), the full backup of each of the last `months` calendar months
+   Per site: the first full backup forever (initial: the first in volumes, the format the stepped backups make and
+   restore piece by piece; a site that only has older single-zip ones keeps its first of those until it has one), the full backup of each of the last `months` calendar months
    (0 = every month, forever; the month's first full backup, UTC), and every other backup (the daily database
    backups, extra full ones) for `days` days. A site's newest backup and newest full backup are always kept, even if
    the site stopped backing up. Without a saved rule nothing is deleted. */
@@ -859,16 +867,17 @@ export async function getRetention(env: Env): Promise<Retention | null> {
   return { days: Number(r.days), months: Number.isInteger(r.months) ? Number(r.months) : DEFAULT_RETENTION.months, initial: r.initial ?? true };
 }
 
-type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number; size?: number; scope?: string | null };
+type StoredBackup = { id: number; site_id: string; created_at: number; key: string; name: string; parts: number; size?: number; scope?: string | null; volumes?: boolean };
 
 // one site's backups, newest first → the ones to delete (scope missing = a full backup from before scopes)
-export function expiredBackups<T extends { created_at: number; scope?: string | null }>(backups: T[], r: Retention, now: number): T[] {
+export function expiredBackups<T extends { created_at: number; scope?: string | null; volumes?: boolean }>(backups: T[], r: Retention, now: number): T[] {
   if (!backups.length) return [];
   const fulls = backups.filter((b) => (b.scope ?? "both") === "both");
   const keep = new Set<T>([backups[0]]);
   if (fulls.length) {
     keep.add(fulls[0]);
-    if (r.initial) keep.add(fulls[fulls.length - 1]);
+    const current = fulls.filter((b) => b.volumes);
+    if (r.initial) keep.add((current.length ? current : fulls)[(current.length ? current : fulls).length - 1]);
   }
   const month = (t: number) => new Date(t).getUTCFullYear() * 12 + new Date(t).getUTCMonth();
   const seen = new Set<number>();
@@ -987,9 +996,9 @@ async function storedBySite(env: Env, now: number) {
   const restoring = new Set(runningJobs(await recentReports(env, now), now).filter((j) => j.kind === "restore").map((j) => j.site_id));
   const bySite = new Map<string, StoredBackup[]>();
   for (const row of results) {
-    const d = JSON.parse(row.data) as { key: string; parts?: number; size?: number; scope?: string };
+    const d = JSON.parse(row.data) as { key: string; parts?: number; size?: number; scope?: string; volumes?: unknown[] };
     const list = bySite.get(row.site_id) ?? [];
-    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1, size: Number(d.size) || 0, scope: d.scope ?? null });
+    list.push({ id: row.id, site_id: row.site_id, created_at: row.created_at, key: d.key, name: d.key.slice(3), parts: d.parts ?? 1, size: Number(d.size) || 0, scope: d.scope ?? null, volumes: Array.isArray(d.volumes) });
     bySite.set(row.site_id, list);
   }
   return { bySite, restoring };

@@ -742,6 +742,15 @@ test("retention: first full backup forever, one full a month for N months, daily
   assert.deepEqual(kept({ days: 7, months: 3, initial: true }, stopped).length, 1, "a site that stopped backing up keeps its newest");
   const old = [{ id: 2, created_at: now - 40 * day, scope: "db" }, { id: 1, created_at: now - 300 * day }];
   assert.equal(expiredBackups(old, { days: 7, months: 1, initial: false }, now).length, 0, "the newest full backup always stays (no scope = full, from before scopes)");
+  // the initial backup kept forever is the first full one in volumes (the current format), not an older single-zip one
+  const mixed = [
+    { id: 4, created_at: now - 2 * day, scope: "db", volumes: true },
+    { id: 3, created_at: now - 60 * day, scope: "both", volumes: true },
+    { id: 2, created_at: now - 200 * day, scope: "both", volumes: true },
+    { id: 1, created_at: now - 300 * day, scope: "both" },
+  ];
+  assert.deepEqual(expiredBackups(mixed, { days: 7, months: 1, initial: true }, now).map((b) => b.id), [1], "first in volumes kept, the old single-zip one goes");
+  assert.deepEqual(expiredBackups(mixed.map(({ volumes, ...b }) => b), { days: 7, months: 1, initial: true }, now).map((b) => b.id), [2], "only single-zip ones: the first of those stays until there's one in volumes");
 
   // what a scheduled backup holds: full for a site without one, on the month's day (or the first run after it), else the database
   const at = (iso: string) => Date.parse(iso);

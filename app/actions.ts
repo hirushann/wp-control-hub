@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, sitesWithoutFullBackup, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -400,6 +400,15 @@ export async function saveSchedule(form: FormData) {
   };
   await putSetting(env(), SCHEDULE_KEY, JSON.stringify(schedule));
   redirect("/settings?scheduled=1#schedule");
+}
+
+// Settings → Backup plan: a full backup now (no updates) for every connected site without one in volumes, the format
+// the stepped backups make; each becomes that site's initial backup. Sites busy with another job say so in Activity.
+export async function backupInitialFulls() {
+  await requireSuper();
+  const targets = await sitesWithoutFullBackup(env());
+  await enqueueSends(env(), targets.map((s) => ({ site: s.id, steps: [{ backup: true as const, update: false, scope: "both" as const }] })));
+  redirect(`/settings?initial=${targets.length}#retention`);
 }
 
 // Settings → Backup retention. "all" removes the rule: nothing is deleted.
