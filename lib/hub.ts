@@ -1060,6 +1060,28 @@ export async function deleteBackupsBetween(env: Env, from: number, to: number, n
   return { ...done, failed: backups.length - done.n };
 }
 
+/* Settings → Delete backups → old single-zip backups: full backups from before volumes (connector < 0.12) of sites
+   that now have a full backup in volumes. A site without one keeps them, a site's newest backup always stays, and
+   sites being restored right now are skipped. */
+export function oldFormatOf<T extends { scope?: string | null; volumes?: boolean }>(list: T[]): T[] {
+  if (!list.some((b) => b.volumes && (b.scope ?? "both") === "both")) return [];
+  return list.filter((b, i) => i > 0 && !b.volumes);
+}
+
+export async function oldFormatBackups(env: Env, now = Date.now()) {
+  const { bySite, restoring } = await storedBySite(env, now);
+  const backups = [...bySite].filter(([site]) => !restoring.has(site)).flatMap(([, list]) => oldFormatOf(list));
+  return { backups, size: backups.reduce((t, b) => t + (b.size ?? 0), 0), sites: new Set(backups.map((b) => b.site_id)).size };
+}
+
+export async function deleteOldFormatBackups(env: Env, now = Date.now()) {
+  const s = await storageConfig(env);
+  if (!s) throw new Error("Backup storage isn't set up (Settings → Backup storage)");
+  const { backups } = await oldFormatBackups(env, now);
+  const done = await deleteBackups(env, s, backups, now);
+  return { ...done, failed: backups.length - done.n };
+}
+
 // "2026-11" → that month; "2026-11-03".."2026-11-20" → those days, both included. UTC. null = not a valid choice.
 export function deleteRange(f: { mode?: string; month?: string; from?: string; to?: string }) {
   const day = (v?: string) => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) ? Date.parse(`${v}T00:00:00Z`) : null);

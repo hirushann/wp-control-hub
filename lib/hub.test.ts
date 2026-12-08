@@ -1454,3 +1454,11 @@ test("connector retries an update check wordpress.org didn't answer, and never t
     offered: [true, false],
   });
 });
+
+test("old single-zip backups: only for sites with a full backup in volumes, never a site's newest", async () => {
+  const { oldFormatOf } = await import("./hub.ts");
+  const b = (id: number, scope: string, volumes?: boolean) => ({ id, scope, volumes });
+  assert.deepEqual(oldFormatOf([b(5, "db", true), b(4, "both", true), b(3, "both"), b(2, "both"), b(1, "db")]).map((x) => x.id), [3, 2, 1]);
+  assert.deepEqual(oldFormatOf([b(3, "both"), b(2, "db", true), b(1, "both")]), [], "no full backup in volumes: keep the old ones");
+  assert.deepEqual(oldFormatOf([b(3, "both"), b(2, "both", true), b(1, "both")]).map((x) => x.id), [1], "the newest stays even when it's old-style");
+});

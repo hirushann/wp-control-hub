@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, sitesWithoutFullBackup, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, deleteOldFormatBackups, sitesWithoutFullBackup, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -377,6 +377,14 @@ export async function deleteBackupsInRange(form: FormData) {
   if (!range) redirect(`/settings?${back}&delError=${encodeURIComponent("Pick a month, or a start and end date.")}#delete`);
   if (form.get("sure") !== "on") redirect(`/settings?${back}&delError=${encodeURIComponent("Tick the box to confirm: deleted backups can’t be brought back.")}#delete`);
   const r = await deleteBackupsBetween(env(), range!.from, range!.to);
+  redirect(`/settings?deleted=${r.n}&deletedSize=${r.size}&deleteFailed=${r.failed}${r.error ? `&deleteError=${encodeURIComponent(r.error)}` : ""}#delete`);
+}
+
+// Settings → Delete backups → old single-zip backups (see oldFormatBackups); resumable: what's deleted stays deleted
+export async function deleteOldBackups(form: FormData) {
+  await requireSuper();
+  if (form.get("sure") !== "on") redirect(`/settings?oldError=${encodeURIComponent("Tick the box to confirm: deleted backups can’t be brought back.")}#delete`);
+  const r = await deleteOldFormatBackups(env());
   redirect(`/settings?deleted=${r.n}&deletedSize=${r.size}&deleteFailed=${r.failed}${r.error ? `&deleteError=${encodeURIComponent(r.error)}` : ""}#delete`);
 }
 

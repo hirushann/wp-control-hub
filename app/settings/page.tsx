@@ -1,11 +1,11 @@
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { backupInitialFulls, currentUser, deleteBackupsInRange, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
+import { backupInitialFulls, currentUser, deleteBackupsInRange, deleteOldBackups, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
 import { SubmitButton } from "@/app/buttons";
 import { Badge, bytes, Card, fmtDate, fmtDay, inputClass, Shell, Skeleton } from "@/app/ui";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { connection } from "next/server";
-import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getHosts, getSchedule, getSetting, nextRun, type Schedule, sitesWithoutFullBackup, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
+import { backupsBetween, BOX_SIZES, boxSpace, deleteRange, type Env, getSites, getBoxSize, getHistoryDays, spaceSummary, type Storage, historyStats, getRetention, getBackupPlan, DEFAULT_RETENTION, getHosts, getSchedule, getSetting, nextRun, oldFormatBackups, type Schedule, sitesWithoutFullBackup, STORAGE_KEY, storageConfig, storageProtocol, storedBackupStats } from "@/lib/hub";
 
 export const metadata = { title: "Settings · WP Control Hub" };
 
@@ -391,7 +391,7 @@ async function DeleteCard({ sp }: { sp: SP }) {
   const env = getCloudflareContext().env as Env;
   const f = { mode: one(sp.delMode) || "month", month: one(sp.delMonth), from: one(sp.delFrom), to: one(sp.delTo) };
   const range = sp.del ? deleteRange(f) : null;
-  const [found, sites] = range ? await Promise.all([backupsBetween(env, range.from, range.to), getSites(env)]) : [null, []];
+  const [found, sites, old] = await Promise.all([range ? backupsBetween(env, range.from, range.to) : null, getSites(env), oldFormatBackups(env)]);
   const hostOf = new Map(sites.map((x) => [x.id, x.url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "")]));
   const deleted = sp.deleted !== undefined ? Number(one(sp.deleted)) : null;
   const failed = Number(one(sp.deleteFailed) || 0);
@@ -415,6 +415,17 @@ async function DeleteCard({ sp }: { sp: SP }) {
           {failed > 0 && ` ${failed} couldn’t be deleted right now and are still listed; try again later.`}
           {sp.deleteError && ` The Storage Box couldn’t be reached: ${one(sp.deleteError)}`}
         </p>
+      )}
+      {old.backups.length > 0 && (
+        <form action={deleteOldBackups} className="mb-6 space-y-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
+          <p>
+            <span className="font-semibold">{old.backups.length} old single-zip backups ({bytes(old.size)}) on {old.sites} sites</span> are from before backups came in volumes.
+            Each of those sites now has a full backup in volumes; a site without one keeps its old ones, and every site keeps its newest backup.
+          </p>
+          {sp.oldError && <p role="alert" className="text-red-700 dark:text-red-400">{one(sp.oldError)}</p>}
+          <label className="flex items-center gap-2"><input type="checkbox" name="sure" className="size-4 accent-red-600" /> I understand these can’t be brought back</label>
+          <SubmitButton variant="primary">Delete old single-zip backups</SubmitButton>
+        </form>
       )}
       {sp.delError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">{one(sp.delError)}</p>}
       {sp.del && !range && !sp.delError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">Pick a month, or a start and end date (the end can’t be before the start).</p>}
