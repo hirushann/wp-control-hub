@@ -109,8 +109,9 @@ export async function insertReport(env: Env, siteId: string, type: string, ok: b
 
 // Fire a job at the plugin. The plugin answers 202 and reports back to /api/report when done.
 // fail: record a failure to send as this report type, with this in front (default: the command's own type)
-// answers that usually pass in a minute or two: rate limits, an overloaded host, Cloudflare unable to reach it
-export const TRANSIENT_STATUS = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
+// answers that usually pass in a minute or two: rate limits, an overloaded host, the hosting account's resource limit
+// (508, CloudLinux: too many PHP processes at once, e.g. during a big backup), Cloudflare unable to reach it
+export const TRANSIENT_STATUS = new Set([429, 502, 503, 504, 508, 520, 521, 522, 523, 524]);
 
 // fail.later: called instead of recording the failure when it's likely to pass (TRANSIENT_STATUS, timeout, network
 // error); returns true when the send will be tried again
@@ -227,6 +228,7 @@ const HINTS: Record<number, string> = {
   404: "the Control Hub plugin isn't installed or active on this site",
   429: "the site's host is rate-limiting requests",
   503: "the site shows a maintenance, coming-soon or “closed” page, or is overloaded",
+  508: "the hosting account hit its resource limit (too many PHP processes at once)",
 };
 
 // Readable reason for a non-2xx answer: the connector's own JSON message if there is one, else a hint plus the page's visible text.

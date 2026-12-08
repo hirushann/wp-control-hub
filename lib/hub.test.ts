@@ -1236,10 +1236,18 @@ test("stepped jobs on the hub: next steps sent quietly, restores told the volume
     await runSend(qenv, delayed[0].body as never);
     assert.deepEqual(sent, [{ cmd: "continue", args: { job: "j1", step: 6 } }]);
     assert.equal(reports.length, before + 1);
+    // the hosting account's resource limit (508, during a big backup) is tried again too
+    delayed.length = 0;
+    siteStatus = 508;
+    await continueJob(qenv, site, { job: "j1", step: 7, kind: "backup" });
+    assert.deepEqual(delayed.map((d) => d.delaySeconds), [30]);
+    siteStatus = 202;
+    await runSend(qenv, delayed[0].body as never);
+    assert.equal(reports.length, before + 1, "got through on the retry");
     // a real error (500) isn't retried
     siteStatus = 500;
     delayed.length = 0;
-    await continueJob(qenv, site, { job: "j1", step: 7, kind: "backup" });
+    await continueJob(qenv, site, { job: "j1", step: 8, kind: "backup" });
     assert.equal(delayed.length, 0);
     assert.equal(reports.length, before + 2);
     siteStatus = 202;
