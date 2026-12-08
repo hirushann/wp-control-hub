@@ -1047,7 +1047,8 @@ test("connector steps: back up, restore, undo a restore that broke the site, rol
       mkdirSync(`${W}/site/wp-content/plugins/wp-control-hub`, { recursive: true });
       // the real plugin, with the functions the harness fakes renamed out of the way
       const src = readFileSync(new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url), "utf8")
-        .replace("function wpch_status(", "function wpch_status_real(").replace("function wpch_health_problem(", "function wpch_health_problem_real(").replace("function wpch_admin_includes(", "function wpch_admin_includes_real(");
+        .replace("function wpch_status(", "function wpch_status_real(").replace("function wpch_health_problem(", "function wpch_health_problem_real(").replace("function wpch_admin_includes(", "function wpch_admin_includes_real(")
+        .replace("function wpch_update_list(", "function wpch_update_list_real(").replace("function wpch_updates_ready(", "function wpch_updates_ready_real(").replace("function wpch_offered(", "function wpch_offered_real(");
       writeFileSync(`${W}/site/wp-content/plugins/wp-control-hub/wp-control-hub.php`, src);
     };
     const snap = () => JSON.parse(sh("php", [`${H}snap.php`]));
@@ -1145,6 +1146,15 @@ test("connector steps: back up, restore, undo a restore that broke the site, rol
     noLeftovers(s5);
     setup(); health([null]);
     assert.equal(last(runJob("backup", { name: "x.zip", upload: upload("x.zip"), update: true, scope: "files" }, updates).reports, "backup").data.scope, "both");
+
+    // wordpress.org didn't answer for themes: what's listed is still installed, and the backup says the list may be short
+    setup(); health([null]);
+    const r6 = runJob("backup", { name: "y.zip", upload: upload("y.zip"), update: true, scope: "db" }, { ...updates, CHECK_FAILS: "themes" }).reports;
+    assert.equal(last(r6, "backup").ok, true);
+    assert.equal(last(r6, "backup").data.update, true);
+    assert.match(String(last(r6, "backup").data.update_note), /didn't answer the update check for themes/);
+    assert.deepEqual(last(r6, "update").data.updated, ["acme/main.php"]);
+    assert.equal(snap().blogname, "changed by update");
   } finally {
     hub.kill();
     db.kill();
@@ -1356,4 +1366,74 @@ test("hosts list: defaults, no duplicates in any case, sorted", async () => {
   const l = ["Hostinger"];
   assert.equal(addHost(l, "hostinger"), l, "already there");
   assert.equal(addHost(l, "   "), l, "nothing typed");
+});
+
+test("connector retries an update check wordpress.org didn't answer, and never takes it for 'nothing to update'", () => {
+  const harness = `
+    // each try answers with the next row: per part, an HTTP code (null = no answer), "pre" = served from a plugin's
+    // cache through pre_http_request, "kept" = no HTTP seen but WordPress kept wordpress.org's list
+    $ANSWERS = []; $CHECKS = 0; $OPT = []; $F = [];
+    function wpch_admin_includes() {}
+    function is_wp_error($x) { return false; }
+    function wpch_option($n) { return $GLOBALS['OPT'][$n] ?? false; }
+    function wpch_put_option($n, $v) { $GLOBALS['OPT'][$n] = $v; }
+    function add_filter($h, $fn) { $GLOBALS['F'][$h] = $fn; }
+    function remove_filter($h) { unset($GLOBALS['F'][$h]); }
+    function wp_remote_retrieve_response_code($r) { return $r['code']; }
+    function wp_clean_update_cache() { $GLOBALS['CHECKS']++; $GLOBALS['ROW'] = array_shift($GLOBALS['ANSWERS']) ?? []; $GLOBALS['KEPT'] = []; }
+    function ask($part, $url) {
+      $a = $GLOBALS['ROW'][$part] ?? null;
+      if ($a === 'pre') { ($GLOBALS['F']['pre_http_request'])(['code' => 200], [], $url); $GLOBALS['KEPT'][$part] = 1; }
+      elseif ($a === 'kept') $GLOBALS['KEPT'][$part] = 1;
+      elseif ($a === 'custom') $GLOBALS['KEPT'][$part] = 'custom'; // answered, for a site with only custom themes
+      elseif ($a !== null) { ($GLOBALS['F']['http_response'])(['code' => $a], [], $url); if ($a === 200) $GLOBALS['KEPT'][$part] = 1; }
+    }
+    function wp_version_check() { ask('core', 'https://api.wordpress.org/core/version-check/1.7/'); }
+    function wp_update_plugins() { ask('plugins', 'https://api.wordpress.org/plugins/update-check/1.1/'); }
+    function wp_update_themes() { ask('themes', 'https://api.wordpress.org/themes/update-check/1.1/'); }
+    function get_core_updates() { return $GLOBALS['CORE']; }
+    // what the check left: a premium vendor's entry always (added even when wordpress.org didn't answer), wordpress.org's when it did
+    function get_site_transient($k) {
+      $part = substr($k, 7);
+      if ($k === 'update_core') return (object) ['updates' => isset($GLOBALS['KEPT']['core']) ? [(object) ['response' => 'latest']] : []];
+      $vendor = ['id' => 'vendor/x', 'url' => 'https://vendor.example'];
+      $org = $part === 'plugins' ? ['id' => 'w.org/plugins/a'] : ['url' => 'https://wordpress.org/themes/t/'];
+      $kept = $GLOBALS['KEPT'][$part] ?? null;
+      return (object) (['response' => ['v/v.php' => (object) $vendor, 'a/a.php' => 1] + ($kept === 1 ? ['org' => (object) $org] : [])] + ($kept ? ['translations' => []] : []));
+    }
+    $src = file_get_contents($argv[1]);
+    preg_match_all('/^const WPCH_CHECK_\\w+ = \\d+;/m', $src, $c); eval(str_replace('PAUSE = 5', 'PAUSE = 0', implode("\\n", $c[0])));
+    foreach (['wpch_premium', 'wpch_answered', 'wpch_refresh_updates', 'wpch_updates_ready', 'wpch_core_offer', 'wpch_offered'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval($m[0]); }
+    $ok = ['core' => 200, 'plugins' => 200, 'themes' => 200];
+    $out = [];
+    $ANSWERS = [['core' => 200, 'plugins' => 429, 'themes' => 200], $ok]; $CHECKS = 0;
+    $out['retried'] = [wpch_refresh_updates(0), $CHECKS, $OPT['wpch_updates_checked'] > 0];
+    $CHECKS = 0;
+    $out['reused'] = [wpch_updates_ready(), $CHECKS];      // a good check minutes ago: not asked again
+    $ANSWERS = [['core' => 'pre', 'plugins' => 'pre', 'themes' => 'kept']]; $CHECKS = 0;
+    $out['cached'] = [wpch_refresh_updates(0), $CHECKS];   // answered from a host's cache, or no HTTP seen at all: still good
+    $ANSWERS = [['core' => 'kept', 'plugins' => 'kept', 'themes' => 'custom']]; $CHECKS = 0;
+    $out['custom'] = [wpch_refresh_updates(0), $CHECKS];   // no wordpress.org theme installed, no HTTP seen: still good
+    $ANSWERS = [['plugins' => 200, 'themes' => 200], ['core' => 503, 'plugins' => 200, 'themes' => 200], ['core' => 200, 'themes' => 200]]; $CHECKS = 0;
+    $out['failed'] = [wpch_refresh_updates(0), $CHECKS, $OPT['wpch_updates_checked']];
+    $ANSWERS = []; $CHECKS = 0;
+    $out['notReady'] = [wpch_updates_ready(), $CHECKS];     // a failed check isn't reused, and an unanswered one names every part
+    $CORE = [(object) ['response' => 'latest', 'current' => '7.0.9'], (object) ['response' => 'upgrade', 'current' => '7.1.5']];
+    $out['core'] = wpch_core_offer()->current;
+    $CORE = [(object) ['response' => 'latest', 'current' => '7.1.5']];
+    $out['noCore'] = wpch_core_offer();
+    $out['offered'] = [wpch_offered('plugin', 'a/a.php'), wpch_offered('plugin', 'b/b.php')];
+    echo json_encode($out);`;
+  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+  assert.deepEqual(JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString()), {
+    retried: [[], 2, true],
+    reused: [[], 0],
+    cached: [[], 1],
+    custom: [[], 1],
+    failed: [["plugins"], 3, 0],
+    notReady: [["core", "plugins", "themes"], 3],
+    core: "7.1.5",
+    noCore: null,
+    offered: [true, false],
+  });
 });

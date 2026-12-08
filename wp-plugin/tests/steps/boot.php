@@ -107,6 +107,10 @@ function wp_remote_get($url, $args) {
 	return ['response' => ['code' => 200]];
 }
 function wpch_status() { return ['updates' => json_decode(getenv('UPDATES') ?: '[]', true)]; }
+function wpch_update_list() { return json_decode(getenv('UPDATES') ?: '[]', true); }
+// CHECK_FAILS=themes,…: the parts wordpress.org didn't answer the update check for
+function wpch_updates_ready() { return array_filter(explode(',', (string) getenv('CHECK_FAILS'))); }
+function wpch_offered($type, $id) { return true; }
 function wpch_health_problem($t = 30) {
 	$f = $GLOBALS['W'] . '/health.json';
 	$q = file_exists($f) ? json_decode(file_get_contents($f), true) : [];

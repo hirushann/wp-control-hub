@@ -157,8 +157,8 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
         <Kpi icon="shield" label="Security" tone={!scan ? "muted" : findings.length ? "bad" : "ok"}
           value={!scan ? "Not scanned" : findings.length ? `${findings.length} finding${findings.length > 1 ? "s" : ""}` : "Clean"}
           sub={scan ? `Scanned ${ago(scan.created_at)}` : "Run a malware scan"} />
-        <Kpi icon="refresh" label="Updates" tone={!statusData ? "muted" : updates.length ? "warn" : "ok"}
-          value={!statusData ? "Unknown" : updates.length ? `${updates.length} pending` : "Up to date"}
+        <Kpi icon="refresh" label="Updates" tone={!statusData ? "muted" : updates.length || statusData.update_check ? "warn" : "ok"}
+          value={!statusData ? "Unknown" : updates.length ? `${updates.length} pending` : statusData.update_check ? "Check incomplete" : "Up to date"}
           sub={status ? `Checked ${ago(status.created_at)}` : "Run a check"} />
         <Kpi icon="archive" label="Last backup" tone={!backups.length ? "warn" : backupAge > 2 * DAY ? "warn" : "ok"}
           value={backups[0] ? ago(backups[0].created_at) : "Never"}
@@ -171,6 +171,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
           <Card title="Pending updates" action={updates.length > 0 && <Badge tone="warn">{updates.length}</Badge>}>
+            {statusData?.update_check && <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">The last check didn’t reach wordpress.org, so free plugin, theme and WordPress updates may be missing. Run “Check for updates” again.</p>}
             {!statusData ? <p className={muted}>Unknown until the first check.</p> : updates.length ? (
               <form action={runCommand}>
                 <input type="hidden" name="id" value={site.id} />

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.2
+ * Version: 0.13.6
  * Requires PHP: 7.4
  */
 
@@ -643,13 +643,68 @@ function wpch_premium($u) {
 	return strpos((string) ($u['id'] ?? ''), 'w.org/') !== 0 && strpos((string) ($u['url'] ?? ''), '//wordpress.org/') === false;
 }
 
-function wpch_status() {
-	wpch_admin_includes();
-	wp_clean_update_cache(); // force fresh checks instead of the 12h cached ones
-	wp_version_check();
-	wp_update_plugins();
-	wp_update_themes();
+/* A fresh update check, asked of wordpress.org. When it doesn't answer (a shared host's IP rate-limited, a timeout),
+   WordPress keeps an emptied list, with only the premium vendors' updates in it: that looks like "nothing to update",
+   and backups before updates went ahead without installing anything. So: retry, install what is listed, and say when
+   the list may be short.
+   Whether it answered is read two ways, either is enough: the HTTP answer itself (also when a plugin serves it from its
+   own cache through pre_http_request, as on Hostinger), and what WordPress kept from the check. */
+const WPCH_CHECK_TRIES = 3;
+const WPCH_CHECK_FRESH = 900; // seconds a good check is reused (the status check made just before a backup)
+const WPCH_CHECK_PAUSE = 5; // seconds before the 2nd try, twice that before the 3rd
 
+// what WordPress kept from the check: core always gets at least a "latest" offer; plugins and themes get a translations
+// list (even on a site with only custom themes or premium plugins), or at least an entry served by wordpress.org
+function wpch_answered($part) {
+	$t = get_site_transient($part === 'core' ? 'update_core' : "update_$part");
+	if (!is_object($t)) return false;
+	if ($part === 'core') return !empty($t->updates);
+	if (isset($t->translations)) return true;
+	foreach (['response', 'no_update'] as $k) foreach ((array) ($t->$k ?? []) as $u) if (!wpch_premium($u)) return true;
+	return false;
+}
+
+// the parts wordpress.org didn't answer for, of core, plugins and themes ([] = a good check); up to WPCH_CHECK_TRIES tries
+function wpch_refresh_updates($pause = WPCH_CHECK_PAUSE) {
+	wpch_admin_includes();
+	for ($try = 1; ; $try++) {
+		$ok   = ['core' => false, 'plugins' => false, 'themes' => false];
+		$seen = function ($response, $url) use (&$ok) {
+			if (preg_match('#//api\.wordpress\.org/(core|plugins|themes)/(?:version|update)-check/#', (string) $url, $m) && !is_wp_error($response)) {
+				$ok[$m[1]] = $ok[$m[1]] || (int) wp_remote_retrieve_response_code($response) === 200;
+			}
+		};
+		$sent = function ($response, $args, $url) use ($seen) { $seen($response, $url); return $response; };
+		$pre  = function ($preempt, $args, $url) use ($seen) { if ($preempt !== false) $seen($preempt, $url); return $preempt; };
+		add_filter('http_response', $sent, 10, 3);
+		add_filter('pre_http_request', $pre, PHP_INT_MAX, 3);
+		wp_clean_update_cache(); // force fresh checks instead of the 12h cached ones
+		wp_version_check();
+		wp_update_plugins();
+		wp_update_themes();
+		remove_filter('http_response', $sent, 10);
+		remove_filter('pre_http_request', $pre, PHP_INT_MAX);
+		$failed = array_keys(array_filter($ok, fn($v, $part) => !$v && !wpch_answered($part), ARRAY_FILTER_USE_BOTH));
+		if (!$failed) {
+			wpch_put_option('wpch_updates_checked', time());
+			return [];
+		}
+		if ($try >= WPCH_CHECK_TRIES) break;
+		sleep($pause * $try);
+	}
+	wpch_put_option('wpch_updates_checked', 0);
+	return $failed;
+}
+
+// reuse a good check from the last few minutes, otherwise check again; the parts wordpress.org didn't answer for
+function wpch_updates_ready() {
+	wpch_admin_includes();
+	return time() - (int) wpch_option('wpch_updates_checked') < WPCH_CHECK_FRESH ? [] : wpch_refresh_updates();
+}
+
+// pending updates as the last check left them
+function wpch_update_list() {
+	wpch_admin_includes();
 	$updates = [];
 	// id = what the hub sends back in args.only to pick items
 	foreach (get_plugin_updates() as $file => $p) {
@@ -658,10 +713,17 @@ function wpch_status() {
 	foreach (get_theme_updates() as $slug => $t) {
 		$updates[] = ['id' => $slug, 'type' => 'theme', 'name' => $t->get('Name'), 'from' => $t->get('Version'), 'to' => $t->update['new_version'], 'premium' => wpch_premium($t->update)];
 	}
-	$core = get_core_updates();
-	if ($core && $core[0]->response === 'upgrade') {
-		$updates[] = ['id' => 'core', 'type' => 'core', 'name' => 'WordPress', 'from' => get_bloginfo('version'), 'to' => $core[0]->current];
+	if ($core = wpch_core_offer()) {
+		$updates[] = ['id' => 'core', 'type' => 'core', 'name' => 'WordPress', 'from' => get_bloginfo('version'), 'to' => $core->current];
 	}
+	return $updates;
+}
+
+function wpch_status() {
+	$failed  = wpch_refresh_updates();
+	$updates = wpch_update_list();
+	// the list may be missing wordpress.org's updates
+	$check = !$failed ? [] : ['update_check' => "wordpress.org didn't answer the update check for " . implode(', ', $failed) . ' (' . WPCH_CHECK_TRIES . ' tries): free updates may be missing from this list'];
 
 	$admins = array_map(function ($u) {
 		return ['login' => $u->user_login, 'email' => $u->user_email];
@@ -700,7 +762,7 @@ function wpch_status() {
 	// read from disk, not a constant: right after a self-update the old code is still in memory
 	$connector = get_file_data(__FILE__, ['v' => 'Version'])['v'];
 
-	return ['wp' => get_bloginfo('version'), 'php' => PHP_VERSION, 'connector' => $connector, 'info' => $info, 'admins' => $admins, 'users' => $users, 'updates' => $updates, 'login_url' => wp_login_url()];
+	return ['wp' => get_bloginfo('version'), 'php' => PHP_VERSION, 'connector' => $connector, 'info' => $info, 'admins' => $admins, 'users' => $users, 'updates' => $updates, 'login_url' => wp_login_url()] + $check;
 }
 
 /* ---------- Malware scan ---------- */
@@ -1258,10 +1320,14 @@ function wpch_backup_pct(array $s) {
 function wpch_backup_start(array &$s) {
 	$args    = $s['args'];
 	$only    = isset($args['only']) ? array_map('strval', (array) $args['only']) : null;
-	$updates = wpch_status()['updates'];
+	// the status check the hub sent just before is reused. What's listed is installed either way; when wordpress.org
+	// didn't answer for a part, its free updates may be missing from the list, and the backup says so
+	$failed  = empty($args['update']) ? [] : wpch_updates_ready();
+	$updates = wpch_update_list();
 	// nightly / "update everything" runs leave premium updates alone
 	if ($only === null) $only = array_column(array_filter($updates, fn($u) => empty($u['premium'])), 'id');
 	$update = !empty($args['update']) && array_intersect(array_column($updates, 'id'), $only);
+	if ($failed) $s['update_note'] = "wordpress.org didn't answer the update check for " . implode(', ', $failed) . ' (' . WPCH_CHECK_TRIES . ' tries): any of those updates missing from the list are installed at the next run.';
 	// rolling back after an update needs the database; files are snapshotted separately
 	// before updates the database is enough when the hub asks for it: an update's rollback puts files back from its own
 	// copies of the folders it replaces, and the database from this export. A files-only backup can't roll back.
@@ -1401,7 +1467,7 @@ function wpch_backup_upload(array &$s) {
 function wpch_backup_report(array &$s) {
 	if (!$s['volumes']) throw new Exception('Nothing to back up: no database tables or files found');
 	$a    = $s['args'];
-	$data = ['key' => 'sb:' . $a['upload']['name'], 'parts' => $s['part'] - 1, 'volumes' => $s['volumes'], 'name' => $a['name'] ?? '', 'size' => $s['size'], 'update' => $s['update'], 'scope' => $s['scope']];
+	$data = ['key' => 'sb:' . $a['upload']['name'], 'parts' => $s['part'] - 1, 'volumes' => $s['volumes'], 'name' => $a['name'] ?? '', 'size' => $s['size'], 'update' => $s['update'], 'scope' => $s['scope']] + (isset($s['update_note']) ? ['update_note' => $s['update_note']] : []);
 	for ($try = 1; !wpch_report('backup', true, $data) && $try < 3; $try++) sleep(5);
 	$s['stage'] = $s['update'] ? 'prepare' : 'done';
 }
@@ -1426,8 +1492,7 @@ function wpch_backup_prepare(array &$s) {
 	$items = [];
 	foreach ($pick(array_keys(get_plugin_updates())) as $id) $items[] = ['plugin', $id];
 	foreach ($pick(array_keys(get_theme_updates())) as $id) $items[] = ['theme', $id];
-	$core = get_core_updates();
-	if ($core && $core[0]->response === 'upgrade' && $pick(['core'])) $items[] = ['core', 'core'];
+	if (wpch_core_offer() && $pick(['core'])) $items[] = ['core', 'core'];
 	$s += ['items' => $items, 'snaps' => 0, 'i' => 0, 'res' => ['updated' => [], 'failed' => [], 'errors' => []]];
 	$s['stage'] = 'snapshot';
 }
@@ -1475,6 +1540,19 @@ function wpch_rmdir($path) {
 	@rmdir($path);
 }
 
+// the newest WordPress release offered as an upgrade (the first offer isn't always one)
+function wpch_core_offer() {
+	foreach ((array) get_core_updates() as $o) if (is_object($o) && ($o->response ?? '') === 'upgrade') return $o;
+	return null;
+}
+
+// is this update still in WordPress's list?
+function wpch_offered($type, $id) {
+	if ($type === 'core') return (bool) wpch_core_offer();
+	$t = get_site_transient($type === 'plugin' ? 'update_plugins' : 'update_themes');
+	return is_object($t) && !empty($t->response[$id]);
+}
+
 function wpch_backup_install(array &$s) {
 	if ($s['i'] >= count($s['items'])) {
 		wpch_report('update', true, $s['res'] + ['rolled_back' => false]);
@@ -1487,10 +1565,12 @@ function wpch_backup_install(array &$s) {
 	[$type, $id] = $s['items'][$s['i']];
 	$s['i']++;
 	wpch_progress('Updating ' . ($type === 'core' ? 'WordPress' : $id), 100 * ($s['i'] - 1) / count($s['items']));
+	// WordPress checks for updates again after each install; if wordpress.org didn't answer, the item looks up to date: ask again
+	if (!wpch_offered($type, $id)) wpch_refresh_updates(3);
 	$skin = new Automatic_Upgrader_Skin();
 	if ($type === 'plugin') $results = (new Plugin_Upgrader($skin))->bulk_upgrade([$id]);
 	elseif ($type === 'theme') $results = (new Theme_Upgrader($skin))->bulk_upgrade([$id]);
-	else $results = ['core' => (new Core_Upgrader($skin))->upgrade(get_core_updates()[0])];
+	else $results = ['core' => ($offer = wpch_core_offer()) ? (new Core_Upgrader($skin))->upgrade($offer) : new WP_Error('no_offer', "wordpress.org didn't offer the WordPress update when it was time to install it; it's tried again at the next run")];
 	foreach ((array) $results as $item => $r) {
 		if ($r && !is_wp_error($r)) {
 			$s['res']['updated'][] = $item;
