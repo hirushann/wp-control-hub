@@ -25,8 +25,9 @@ export function reportDetail(r: Report) {
     : r.type === "restore" ? (d.checked ? (d.was_broken ? "Checked afterwards: the site works again" : "Checked afterwards: the site works") : d.note ?? "Not checked afterwards (connector older than 0.12.0)")
     : r.type === "connector" ? `Connector updated to ${d.version}`
     : r.type === "settings" ? Object.entries(d).map(([k, v]) => `${SETTINGS[k as Setting] ?? k} ${v ? "on" : "off"}`).join(", ")
-    : r.type === "user" ? (d.action === "add" ? `Added ${d.login} as ${d.role}` : `Deleted ${d.login}`) : "";
+    : r.type === "user" ? (d.action === "add" ? `Added ${d.login} as ${d.role}` : `Deleted ${d.login}`)
+    : r.type === "plugin" ? [d.removed.length ? `Removed ${d.removed.map((p: string) => p.split("/")[0]).join(", ")}` : "Nothing to remove", d.missing?.length && `not installed: ${d.missing.map((p: string) => p.split("/")[0]).join(", ")}`, d.warning].filter(Boolean).join(" · ") : "";
   const title = r.type === "queued" ? "Started" : r.type === "status" ? "Check for updates" : r.type === "scan" ? "Malware scan" : r.type[0].toUpperCase() + r.type.slice(1);
-  const dot = !r.ok ? "bg-red-500" : rolledBack || warning ? "bg-amber-500" : r.type === "queued" ? "bg-indigo-500" : "bg-emerald-500";
+  const dot = !r.ok ? "bg-red-500" : rolledBack || warning || (r.type === "plugin" && d.warning) ? "bg-amber-500" : r.type === "queued" ? "bg-indigo-500" : "bg-emerald-500";
   return { title, detail: String(detail ?? "").slice(0, 600), dot, rolledBack };
 }

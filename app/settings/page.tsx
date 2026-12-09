@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { backupInitialFulls, currentUser, deleteBackupsInRange, deleteOldBackups, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
+import { backupInitialFulls, bulkRemovePlugins, currentUser, deleteBackupsInRange, deleteOldBackups, saveBackupStorage, saveBoxSize, saveHistory, saveHosts, saveRetention, saveSchedule } from "@/app/actions";
 import { SubmitButton } from "@/app/buttons";
 import { Badge, bytes, Card, fmtDate, fmtDay, inputClass, Shell, Skeleton } from "@/app/ui";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
@@ -216,6 +216,29 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
           </Suspense>
         </section>
       )}
+
+      <section id="plugins" className="scroll-mt-20 lg:col-span-2">
+        <Card title="Remove plugins">
+          {sp.pluginsError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-500/10 dark:text-red-400">{String(sp.pluginsError)}</p>}
+          {sp.removing && (
+            <div role="status" className="mb-4 space-y-1 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">
+              <p>Removing on {String(sp.removing)} sites. Each site’s result shows in Activity under “Users, plugins & site settings”.</p>
+              {sp.noBackup && <p className="text-amber-800 dark:text-amber-300">Skipped, no full backup in storage: {String(sp.noBackup)}</p>}
+              {sp.oldConnector && <p className="text-amber-800 dark:text-amber-300">Skipped, connector older than 0.13.11: {String(sp.oldConnector)}</p>}
+            </div>
+          )}
+          <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
+            Deactivates and deletes these plugins on every connected site, like Plugins → Delete in WordPress, which also runs the plugin’s own uninstall (its settings go).
+            Only sites with a full backup in storage are included, so a site can be put back as it was; sites without the plugin just report it as not installed.
+          </p>
+          <form action={bulkRemovePlugins} className="space-y-3">
+            <label htmlFor="plugins" className="block text-sm font-medium">Plugin files, one per line</label>
+            <textarea id="plugins" name="plugins" required rows={3} placeholder={"wpvivid-backuprestore/wpvivid-backuprestore.php\nwpvivid-backup-pro/wpvivid-backup-pro.php"} className={`${inputClass} font-mono`} />
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="sure" className="size-4 accent-red-600" /> I understand removed plugins and their settings can’t be brought back from here</label>
+            <SubmitButton variant="primary">Remove from all sites</SubmitButton>
+          </form>
+        </Card>
+      </section>
 
       <section id="hosts" className="scroll-mt-20 lg:col-span-2">
         <Card title="Hosts" action={<Badge tone="muted">{hosts.length} host{hosts.length === 1 ? "" : "s"}</Badge>}>

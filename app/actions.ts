@@ -3,7 +3,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { refresh } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, deleteOldFormatBackups, sitesWithoutFullBackup, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY } from "@/lib/hub";
+import { backup, deleteBackupsBetween, deleteRange, enqueueSends, BOX_SIZE_KEY, BOX_SIZES, HISTORY_KEY, DEFAULT_SCHEDULE, RETENTION_KEY, type Schedule, SCHEDULE_KEY, validTimeZone, saveStorage, storageConfig, storageUrl, testStorage, JOBS, notConnected, PAIRING_HOURS, putSetting, queue, siteKey, type BackupScope, canSee, isRestricted, connectorVersion, authenticate, createSession, type Env, getSite, getSites, hashPassword, latestReports, PLUGIN_VERSION, ROOT_USERNAME, sessionUser, restore, SESSION_COOKIE, SESSION_TTL, type Setting, SETTINGS, siteSetting, updateConnector, userCommand, cleanHostName, deleteOldFormatBackups, sitesWithoutFullBackup, PLAN_KEY, type BackupPlan, getHosts, addHost, HOSTS_KEY, lastFullBackups, removablePlugin, versionAtLeast } from "@/lib/hub";
 
 const env = () => getCloudflareContext().env as Env;
 
@@ -386,6 +386,27 @@ export async function deleteOldBackups(form: FormData) {
   if (form.get("sure") !== "on") redirect(`/settings?oldError=${encodeURIComponent("Tick the box to confirm: deleted backups can’t be brought back.")}#delete`);
   const r = await deleteOldFormatBackups(env());
   redirect(`/settings?deleted=${r.n}&deletedSize=${r.size}&deleteFailed=${r.failed}${r.error ? `&deleteError=${encodeURIComponent(r.error)}` : ""}#delete`);
+}
+
+// Settings → Remove plugins: from every connected site that has a full backup in storage (so it can be brought back)
+// and connector 0.13.11+; the others are skipped and named on the page
+export async function bulkRemovePlugins(form: FormData) {
+  await requireSuper();
+  const back = (q: Record<string, string>): never => redirect(`/settings?${new URLSearchParams(q)}#plugins`);
+  const plugins = [...new Set(String(form.get("plugins") ?? "").split(/[\s,]+/).filter(Boolean))];
+  const bad = plugins.filter((p) => !removablePlugin(p));
+  if (!plugins.length) back({ pluginsError: "Enter at least one plugin file, like wpvivid-backuprestore/wpvivid-backuprestore.php." });
+  if (bad.length) back({ pluginsError: `Not a plugin file: ${bad.join(", ")}. Use the folder and main file, like wpvivid-backuprestore/wpvivid-backuprestore.php.` });
+  if (form.get("sure") !== "on") back({ pluginsError: "Tick the box to confirm: removed plugins and their settings can’t be brought back from the hub." });
+  const [sites, latest, full, me] = await Promise.all([getSites(env()), latestReports(env()), lastFullBackups(env()), currentUser()]);
+  const connected = sites.filter((s) => canSee(me, s) && !notConnected(latest.get(`${s.id}:status`)));
+  const noBackup = connected.filter((s) => !full.has(s.id));
+  const oldConnector = connected.filter((s) => full.has(s.id) && !versionAtLeast(connectorVersion(latest.get(`${s.id}:status`)), "0.13.11"));
+  const targets = connected.filter((s) => full.has(s.id) && !oldConnector.includes(s));
+  const job = `Removing ${plugins.map((p) => p.split("/")[0]).join(", ")}`;
+  await enqueueSends(env(), targets.map((s) => ({ site: s.id, steps: [{ cmd: "plugin", args: { action: "remove", plugins }, job }] })));
+  const names = (l: typeof sites) => l.map((s) => s.url.replace(/^https?:\/\//, "")).join(", ");
+  back({ removing: String(targets.length), ...(noBackup.length && { noBackup: names(noBackup) }), ...(oldConnector.length && { oldConnector: names(oldConnector) }) });
 }
 
 // Settings → Schedule: when checks, backups and scans run (runScheduled reads it every 30 minutes)

@@ -5,9 +5,9 @@ export type Site = { id: string; url: string; secret: string; allowed_admins: st
 export type Org = { id: string; name: string; created_at: number; sites: number };
 export type Report = { id: number; site_id: string; type: string; ok: number; data: string; created_at: number };
 
-export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings"];
+export const REPORT_TYPES = ["status", "scan", "backup", "update", "restore", "connector", "user", "settings", "plugin"];
 // connector plugin version this hub serves at /wp-control-hub.zip; must match the plugin header (checked in hub.test.ts)
-export const PLUGIN_VERSION = "0.13.10";
+export const PLUGIN_VERSION = "0.13.11";
 export type BackupScope = "both" | "db" | "files";
 const enc = new TextEncoder();
 
@@ -389,7 +389,7 @@ export const ACTIVITY_KINDS = {
   update: { label: "Updates", types: ["update"] },
   restore: { label: "Restores", types: ["restore"] },
   connector: { label: "Connector updates", types: ["connector"] },
-  admin: { label: "Users & site settings", types: ["user", "settings"] },
+  admin: { label: "Users, plugins & site settings", types: ["user", "settings", "plugin"] },
   queued: { label: "Jobs started", types: ["queued"] },
 } as const;
 export type ActivityKind = keyof typeof ACTIVITY_KINDS;
@@ -443,9 +443,26 @@ export async function siteSetting(env: Env, site: Site, setting: Setting, on: bo
   await queue(env, site, "settings", { [setting]: on }, `Turning ${SETTINGS[setting].toLowerCase()} ${on ? "on" : "off"}`);
 }
 
+// deactivates and deletes the plugins (files as "folder/file.php"); connector 0.13.11+
+export async function removePlugins(env: Env, site: Site, plugins: string[]) {
+  await queue(env, site, "plugin", { action: "remove", plugins }, `Removing ${plugins.map((p) => p.split("/")[0]).join(", ")}`);
+}
+
 export async function userCommand(env: Env, site: Site, args: { action: "add"; login: string; email: string; role: string } | { action: "delete"; login: string }) {
   await queue(env, site, "user", args, `${args.action === "add" ? "Adding" : "Deleting"} user ${args.login}`);
 }
+
+// "0.13.11" >= "0.13.9": compared number by number
+export function versionAtLeast(v: string | undefined, min: string) {
+  if (!v) return false;
+  const a = v.split(".").map(Number), b = min.split(".").map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  return true;
+}
+
+// a plugin file as WordPress names it ("folder/file.php"); never the connector itself
+export const PLUGIN_FILE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.php$/;
+export const removablePlugin = (p: string) => PLUGIN_FILE.test(p) && !p.startsWith("wp-control-hub/") && !p.includes("..");
 
 // version the site last reported; undefined = plugin older than 0.3.0 (can't self-update, needs one manual install)
 export const connectorVersion = (status?: Report) => (status?.ok ? (JSON.parse(status.data).connector as string | undefined) : undefined);
@@ -1199,9 +1216,10 @@ export function summarize(reports: Report[]) {
     latestFindings: (scans[0]?.d.findings ?? []) as { file: string; reason: string }[],
     lastScanAt: scans[0]?.created_at,
     failedJobs: reports.filter((r) => !r.ok).length,
-    changes: [...ok("user"), ...ok("settings")].map((r) => ({
+    changes: [...ok("user"), ...ok("settings"), ...ok("plugin").filter((r) => r.d.removed?.length)].map((r) => ({
       at: r.created_at,
       text: r.type === "user" ? (r.d.action === "add" ? `Added user ${r.d.login} (${r.d.role})` : `Removed user ${r.d.login}`)
+        : r.type === "plugin" ? `Removed plugin${r.d.removed.length > 1 ? "s" : ""} ${r.d.removed.map((p: string) => p.split("/")[0]).join(", ")}`
         : Object.entries(r.d).map(([k, v]) => `${SETTINGS[k as Setting] ?? k} turned ${v ? "on" : "off"}`).join(", "),
     })),
   };

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.10
+ * Version: 0.13.11
  * Requires PHP: 7.4
  */
 
@@ -412,7 +412,7 @@ function wpch_check_request(WP_REST_Request $r) {
 function wpch_command(WP_REST_Request $r) {
 	$p   = json_decode($r->get_body(), true);
 	$cmd = $p['cmd'] ?? '';
-	if (!in_array($cmd, ['status', 'scan', 'backup', 'restore', 'connector', 'user', 'settings', 'continue'], true)) {
+	if (!in_array($cmd, ['status', 'scan', 'backup', 'restore', 'connector', 'user', 'settings', 'plugin', 'continue'], true)) {
 		return new WP_Error('wpch_cmd', 'Unknown command', ['status' => 400]);
 	}
 	// Hostinger hands a long-running request to PHP a second time, minutes later; a signed request is acted on once
@@ -521,7 +521,7 @@ function wpch_log($dir, $what, $ok, $text) {
 
 const WPCH_LOG_NAMES = [
 	'status' => 'Check for updates', 'scan' => 'Malware scan', 'backup' => 'Backup', 'update' => 'Updates', 'restore' => 'Restore',
-	'connector' => 'Connector update', 'user' => 'WordPress user', 'settings' => 'Site settings', 'log' => 'Activity log',
+	'connector' => 'Connector update', 'user' => 'WordPress user', 'settings' => 'Site settings', 'plugin' => 'Remove plugins', 'log' => 'Activity log',
 ];
 
 // what the hub asked for, in words; only the parts worth showing (never the upload ticket)
@@ -533,6 +533,7 @@ function wpch_log_request($cmd, $args) {
 		case 'restore':  return 'Restore backup ' . preg_replace('/^sb:/', '', (string) ($args['key'] ?? ''));
 		case 'user':     return (($args['action'] ?? '') === 'delete' ? 'Delete user ' : 'Add user ') . sanitize_user((string) ($args['login'] ?? '')) . (isset($args['role']) ? ' (' . sanitize_key($args['role']) . ')' : '');
 		case 'settings': return implode(', ', array_map(fn($k, $v) => sanitize_key($k) . ' ' . ($v ? 'on' : 'off'), array_keys($args), $args));
+		case 'plugin':   return 'Remove plugins: ' . implode(', ', array_map('sanitize_text_field', array_map('strval', (array) ($args['plugins'] ?? []))));
 		default:         return WPCH_LOG_NAMES[$cmd] ?? $cmd;
 	}
 }
@@ -562,6 +563,7 @@ function wpch_log_result($type, $ok, $d) {
 		case 'connector': return 'Now version ' . ($d['version'] ?? '?');
 		case 'user':      return (($d['action'] ?? '') === 'delete' ? 'Deleted ' : 'Added ') . ($d['login'] ?? '') . (isset($d['role']) ? ' (' . $d['role'] . ')' : '');
 		case 'settings':  return implode(', ', array_map(fn($k, $v) => $k . ' ' . ($v ? 'on' : 'off'), array_keys($d), $d));
+		case 'plugin':    return ($d['removed'] ? 'Removed ' . implode(', ', $d['removed']) : 'Nothing to remove') . (!empty($d['missing']) ? '; not installed: ' . implode(', ', $d['missing']) : '') . (!empty($d['warning']) ? '; ' . $d['warning'] : '');
 		default:          return 'Done';
 	}
 }
@@ -623,6 +625,7 @@ function wpch_run_job($cmd, $args) {
 			case 'connector': wpch_self_update(); break;
 			case 'user':    wpch_user($args); break;
 			case 'settings': wpch_settings($args); break;
+			case 'plugin':  wpch_plugin($args); break;
 		}
 	} catch (Throwable $e) {
 		wpch_report($cmd, false, ['error' => $e->getMessage()]);
@@ -1984,6 +1987,43 @@ function wpch_user($args) {
 	} else {
 		throw new Exception('Unknown user action');
 	}
+	wpch_report('status', true, wpch_status());
+}
+
+/* ---------- Plugins: remove (deactivate, then delete like Plugins → Delete, which runs the plugin's uninstall) ---------- */
+
+// args: action "remove", plugins: plugin files ("folder/file.php"). Plugins that aren't installed are listed as missing.
+function wpch_plugin($args) {
+	wpch_admin_includes();
+	if (($args['action'] ?? '') !== 'remove') throw new Exception('Unknown plugin action');
+	$want = [];
+	foreach ((array) ($args['plugins'] ?? []) as $p) {
+		$p = (string) $p;
+		if (!preg_match('~^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.php$~', $p) || validate_file($p) !== 0) throw new Exception("Not a plugin file: $p");
+		if (dirname($p) === dirname(plugin_basename(__FILE__))) throw new Exception("The connector can't remove itself");
+		$want[] = $p;
+	}
+	if (!$want) throw new Exception('No plugins given');
+	$installed = get_plugins();
+	$present = array_values(array_filter($want, fn($p) => isset($installed[$p])));
+	$missing = array_values(array_diff($want, $present));
+	$removed = [];
+	if ($present) {
+		// WPvivid's uninstall deletes its local backup folder when its "clear folder on uninstall" option is on: keep those files
+		$wpvivid = get_option('wpvivid_common_setting');
+		if (is_array($wpvivid) && !empty($wpvivid['uninstall_clear_folder'])) update_option('wpvivid_common_setting', ['uninstall_clear_folder' => false] + $wpvivid);
+		deactivate_plugins($present);
+		$r = delete_plugins($present);
+		if ($r === null) throw new Exception("WordPress can't write to the plugins folder without FTP details, so nothing was deleted (the plugins are now deactivated)");
+		if (is_wp_error($r)) throw new Exception('Deleting failed: ' . wpch_update_error($r) . ' (the plugins are now deactivated)');
+		wp_clean_plugins_cache(false);
+		$left = get_plugins();
+		$removed = array_values(array_filter($present, fn($p) => !isset($left[$p])));
+		if ($still = array_diff($present, $removed)) throw new Exception('Still installed after deleting: ' . implode(', ', $still));
+	}
+	$d = ['action' => 'remove', 'removed' => $removed, 'missing' => $missing];
+	if ($removed && ($problem = wpch_health_problem(15, 45))) $d['warning'] = "the site doesn't load properly since: $problem";
+	wpch_report('plugin', true, $d);
 	wpch_report('status', true, wpch_status());
 }
 

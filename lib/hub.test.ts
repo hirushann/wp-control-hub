@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { adminIssues, backup, PLUGIN_VERSION, checkPassword, createSession, type Env, hashPassword, passwordOk, sessionUser, sign, verify, type Report, type Site } from "./hub.ts";
+import { adminIssues, backup, PLUGIN_VERSION, checkPassword, createSession, type Env, hashPassword, passwordOk, removablePlugin, sessionUser, sign, verify, versionAtLeast, type Report, type Site } from "./hub.ts";
 
 test("signature matches the plugin's PHP wpch_sign()", async () => {
   const ts = String(Math.floor(Date.now() / 1000));
@@ -941,8 +941,8 @@ test("activity history: 90 days unless set; the clean-up keeps what pages still 
   const page = await activityLog(env, { siteIds: ["a", "b"], kind: "admin", result: "failed", since: 5, before: 100, limit: 2 });
   assert.deepEqual(page, { reports: [{ id: 9 }, { id: 8 }], more: true });
   const q = calls.at(-1)!;
-  assert.equal(q.sql, "SELECT * FROM reports WHERE site_id IN (?,?) AND type IN (?,?) AND ok = 0 AND created_at >= ? AND id < ? ORDER BY id DESC LIMIT ?");
-  assert.deepEqual(q.args, ["a", "b", "user", "settings", 5, 100, 3]);
+  assert.equal(q.sql, "SELECT * FROM reports WHERE site_id IN (?,?) AND type IN (?,?,?) AND ok = 0 AND created_at >= ? AND id < ? ORDER BY id DESC LIMIT ?");
+  assert.deepEqual(q.args, ["a", "b", "user", "settings", "plugin", 5, 100, 3]);
   assert.deepEqual(await activityLog(env, { siteIds: [] }), { reports: [], more: false }, "a search matching no site shows nothing");
 });
 
@@ -1484,6 +1484,53 @@ test("connector retries an update check wordpress.org didn't answer, and never t
     noCore: null,
     offered: [true, false],
   });
+});
+
+test("connector remove plugins: deletes what's installed, keeps WPvivid's backups, refuses bad names", () => {
+  const harness = `
+    $PLUGINS = ['wpvivid-backuprestore/wpvivid-backuprestore.php' => [], 'wpvivid-backup-pro/wpvivid-backup-pro.php' => [], 'akismet/akismet.php' => []];
+    $OPTS = ['wpvivid_common_setting' => ['uninstall_clear_folder' => 1, 'x' => 2]]; $DONE = []; $REPORTS = [];
+    class WP_Error { function get_error_message() { return 'e'; } }
+    function is_wp_error($x) { return $x instanceof WP_Error; }
+    function wpch_admin_includes() {}
+    function plugin_basename($f) { return 'wp-control-hub/wp-control-hub.php'; }
+    function validate_file($f) { return str_contains($f, '..') ? 1 : 0; }
+    function get_plugins() { return $GLOBALS['PLUGINS']; }
+    function get_option($k) { return $GLOBALS['OPTS'][$k] ?? false; }
+    function update_option($k, $v) { $GLOBALS['OPTS'][$k] = $v; }
+    function deactivate_plugins($p) { $GLOBALS['DONE'][] = 'deactivate ' . implode(',', $p); }
+    function delete_plugins($p) { $GLOBALS['DONE'][] = 'delete:' . $GLOBALS['OPTS']['wpvivid_common_setting']['uninstall_clear_folder']; foreach ($p as $x) unset($GLOBALS['PLUGINS'][$x]); return true; }
+    function wp_clean_plugins_cache($x) {}
+    function wpch_update_error($e) { return 'e'; }
+    function wpch_health_problem($t, $p) { return null; }
+    function wpch_status() { return []; }
+    function wpch_report($type, $ok, $d) { $GLOBALS['REPORTS'][] = [$type, $d]; }
+    $src = file_get_contents($argv[1]);
+    preg_match('/^function wpch_plugin\\(.*?^}$/sm', $src, $m); eval($m[0]);
+    $try = function ($args) { $GLOBALS['REPORTS'] = []; try { wpch_plugin($args); return $GLOBALS['REPORTS'][0]; } catch (Exception $e) { return $e->getMessage(); } };
+    echo json_encode([
+      'remove' => $try(['action' => 'remove', 'plugins' => ['wpvivid-backup-pro/wpvivid-backup-pro.php', 'wpvivid-backuprestore/wpvivid-backuprestore.php', 'gone/gone.php']]),
+      'done' => $DONE, 'opts' => $OPTS, 'left' => array_keys($PLUGINS),
+      'self' => $try(['action' => 'remove', 'plugins' => ['wp-control-hub/wp-control-hub.php']]),
+      'bad' => $try(['action' => 'remove', 'plugins' => ['../wp-config.php']]),
+      'none' => $try(['action' => 'remove', 'plugins' => []]),
+    ]);`;
+  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+  const out = JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString());
+  assert.deepEqual(out.remove, ["plugin", { action: "remove", removed: ["wpvivid-backup-pro/wpvivid-backup-pro.php", "wpvivid-backuprestore/wpvivid-backuprestore.php"], missing: ["gone/gone.php"] }]);
+  assert.deepEqual(out.done, ["deactivate wpvivid-backup-pro/wpvivid-backup-pro.php,wpvivid-backuprestore/wpvivid-backuprestore.php", "delete:"]);
+  assert.deepEqual(out.opts.wpvivid_common_setting, { uninstall_clear_folder: false, x: 2 });
+  assert.deepEqual(out.left, ["akismet/akismet.php"]);
+  assert.equal(out.self, "The connector can't remove itself");
+  assert.equal(out.bad, "Not a plugin file: ../wp-config.php");
+  assert.equal(out.none, "No plugins given");
+});
+
+test("versionAtLeast and removablePlugin", () => {
+  assert.ok(versionAtLeast("0.13.11", "0.13.11") && versionAtLeast("0.13.11", "0.13.9") && versionAtLeast("1.0", "0.13.11"));
+  assert.ok(!versionAtLeast("0.13.10", "0.13.11") && !versionAtLeast(undefined, "0.1"));
+  assert.ok(removablePlugin("wpvivid-backup-pro/wpvivid-backup-pro.php"));
+  assert.ok(!removablePlugin("wp-control-hub/wp-control-hub.php") && !removablePlugin("hello.php") && !removablePlugin("a/../b.php"));
 });
 
 test("connector health check: a slow first load is asked again, a broken site rolls back at once", () => {
