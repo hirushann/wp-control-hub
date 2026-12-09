@@ -121,7 +121,8 @@ function wpch_health_problem($t = 30) {
 function wpch_admin_includes() {}
 
 // updates: a fake plugin update that changes the plugin's files and the database
-function get_plugin_updates() { return array_flip(array_column(json_decode(getenv('UPDATES') ?: '[]', true), 'id')); }
+// LOST_LIST=1: WordPress's own list comes back empty in later requests (an object cache that loses it)
+function get_plugin_updates() { return getenv('LOST_LIST') ? [] : array_flip(array_column(json_decode(getenv('UPDATES') ?: '[]', true), 'id')); }
 function get_theme_updates() { return []; }
 function get_core_updates() { return []; }
 class Automatic_Upgrader_Skin { function get_upgrade_messages() { return []; } }

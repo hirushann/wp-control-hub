@@ -1130,7 +1130,7 @@ test("connector steps: back up, restore, undo a restore that broke the site, rol
     // backup, then an update that breaks the site: its folder goes back at once, then the database
     setup(); health(["https://x.test/ shows a critical error"]);
     const pre = snap();
-    const updates = { UPDATES: JSON.stringify([{ id: "acme/main.php" }]) };
+    const updates = { UPDATES: JSON.stringify([{ id: "acme/main.php", type: "plugin" }]) };
     const u = last(runJob("backup", { name: "u.zip", upload: upload("u.zip"), update: true }, updates).reports, "update");
     assert.deepEqual(u, { type: "update", ok: true, data: { updated: ["acme/main.php"], failed: [], errors: [], rolled_back: true, reason: "https://x.test/ shows a critical error" } });
     const s4 = snap();
@@ -1164,6 +1164,11 @@ test("connector steps: back up, restore, undo a restore that broke the site, rol
     assert.match(String(last(r6, "backup").data.update_note), /didn't answer the update check for themes/);
     assert.deepEqual(last(r6, "update").data.updated, ["acme/main.php"]);
     assert.equal(snap().blogname, "changed by update");
+
+    // WordPress's update list is lost between requests: the install steps use the list the job made at its start
+    setup(); health([null]);
+    const r7 = runJob("backup", { name: "z.zip", upload: upload("z.zip"), update: true, scope: "db" }, { ...updates, LOST_LIST: "1" }).reports;
+    assert.deepEqual(last(r7, "update").data, { updated: ["acme/main.php"], failed: [], errors: [], rolled_back: false });
   } finally {
     hub.kill();
     db.kill();
@@ -1394,6 +1399,15 @@ test("connector retries an update check wordpress.org didn't answer, and never t
     function is_wp_error($x) { return false; }
     function wpch_option($n) { return $GLOBALS['OPT'][$n] ?? false; }
     function wpch_put_option($n, $v) { $GLOBALS['OPT'][$n] = $v; }
+    function wp_cache_delete() {}
+    // another check on the site: LOCKS = what each GET_LOCK answers in turn (default: free)
+    $LOCKS = []; $HELD = 0;
+    function wpch_check_lock($wait) {
+      $got = array_key_exists(0, $GLOBALS['LOCKS']) ? array_shift($GLOBALS['LOCKS']) : true;
+      if ($got) $GLOBALS['HELD']++;
+      return $got;
+    }
+    function wpch_check_unlock() { $GLOBALS['HELD']--; }
     function add_filter($h, $fn) { $GLOBALS['F'][$h] = $fn; }
     function remove_filter($h) { unset($GLOBALS['F'][$h]); }
     function wp_remote_retrieve_response_code($r) { return $r['code']; }
@@ -1420,13 +1434,13 @@ test("connector retries an update check wordpress.org didn't answer, and never t
     }
     $src = file_get_contents($argv[1]);
     preg_match_all('/^const WPCH_CHECK_\\w+ = \\d+;/m', $src, $c); eval(str_replace('PAUSE = 5', 'PAUSE = 0', implode("\\n", $c[0])));
-    foreach (['wpch_premium', 'wpch_answered', 'wpch_refresh_updates', 'wpch_updates_ready', 'wpch_core_offer', 'wpch_offered'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval($m[0]); }
+    foreach (['wpch_premium', 'wpch_answered', 'wpch_refresh_updates', 'wpch_check_wordpress_org', 'wpch_updates_ready', 'wpch_core_offer', 'wpch_offered'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval($m[0]); }
     $ok = ['core' => 200, 'plugins' => 200, 'themes' => 200];
     $out = [];
     $ANSWERS = [['core' => 200, 'plugins' => 429, 'themes' => 200], $ok]; $CHECKS = 0;
     $out['retried'] = [wpch_refresh_updates(0), $CHECKS, $OPT['wpch_updates_checked'] > 0];
-    $CHECKS = 0;
-    $out['reused'] = [wpch_updates_ready(), $CHECKS];      // a good check minutes ago: not asked again
+    $ANSWERS = [$ok]; $CHECKS = 0;
+    $out['ownCheck'] = [wpch_updates_ready(), $CHECKS];    // a good check minutes ago is not reused: a backup checks itself
     $ANSWERS = [['core' => 'pre', 'plugins' => 'pre', 'themes' => 'kept']]; $CHECKS = 0;
     $out['cached'] = [wpch_refresh_updates(0), $CHECKS];   // answered from a host's cache, or no HTTP seen at all: still good
     $ANSWERS = [['core' => 'kept', 'plugins' => 'kept', 'themes' => 'custom']]; $CHECKS = 0;
@@ -1435,6 +1449,13 @@ test("connector retries an update check wordpress.org didn't answer, and never t
     $out['failed'] = [wpch_refresh_updates(0), $CHECKS, $OPT['wpch_updates_checked']];
     $ANSWERS = []; $CHECKS = 0;
     $out['notReady'] = [wpch_updates_ready(), $CHECKS];     // a failed check isn't reused, and an unanswered one names every part
+    // a check already running (the status check the hub sent a second before the backup) still running after the wait:
+    // check anyway; the lock is released after every check
+    $LOCKS = [false]; $ANSWERS = [$ok]; $CHECKS = 0;
+    $out['busy'] = [wpch_refresh_updates(0), $CHECKS, $HELD];
+    // no named locks on this server (null): check anyway
+    $LOCKS = [null]; $ANSWERS = [$ok]; $CHECKS = 0;
+    $out['noLocks'] = [wpch_refresh_updates(0), $CHECKS, $HELD];
     $CORE = [(object) ['response' => 'latest', 'current' => '7.0.9'], (object) ['response' => 'upgrade', 'current' => '7.1.5']];
     $out['core'] = wpch_core_offer()->current;
     $CORE = [(object) ['response' => 'latest', 'current' => '7.1.5']];
@@ -1444,11 +1465,13 @@ test("connector retries an update check wordpress.org didn't answer, and never t
   const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
   assert.deepEqual(JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString()), {
     retried: [[], 2, true],
-    reused: [[], 0],
+    ownCheck: [[], 1],
     cached: [[], 1],
     custom: [[], 1],
     failed: [["plugins"], 3, 0],
     notReady: [["core", "plugins", "themes"], 3],
+    busy: [[], 1, 0],
+    noLocks: [[], 1, 0],
     core: "7.1.5",
     noCore: null,
     offered: [true, false],

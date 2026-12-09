@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.6
+ * Version: 0.13.9
  * Requires PHP: 7.4
  */
 
@@ -650,7 +650,6 @@ function wpch_premium($u) {
    Whether it answered is read two ways, either is enough: the HTTP answer itself (also when a plugin serves it from its
    own cache through pre_http_request, as on Hostinger), and what WordPress kept from the check. */
 const WPCH_CHECK_TRIES = 3;
-const WPCH_CHECK_FRESH = 900; // seconds a good check is reused (the status check made just before a backup)
 const WPCH_CHECK_PAUSE = 5; // seconds before the 2nd try, twice that before the 3rd
 
 // what WordPress kept from the check: core always gets at least a "latest" offer; plugins and themes get a translations
@@ -664,9 +663,42 @@ function wpch_answered($part) {
 	return false;
 }
 
+/* One check at a time on a site. The hub starts a status check and then a backup before updates a second apart, and
+   both ran a check at once: each one's wp_clean_update_cache() emptied the list the other had just filled, so the
+   backup read a short or empty list and skipped most updates. Now the second waits for the first, then checks itself:
+   reusing the other's answer means reading what it left in WordPress's update list from another request, and on some
+   sites that list doesn't last from one request to the next (an object cache that loses it).
+   A MySQL named lock: released by the server if the PHP process dies. true = held, false = busy, null = no locks here. */
+const WPCH_CHECK_WAIT = 120; // seconds to wait for a check already running (3 tries with pauses and timeouts)
+
+function wpch_check_lock_name() {
+	global $wpdb;
+	return 'wpch_check_' . md5(DB_NAME . '|' . $wpdb->prefix); // locks are server-wide; shared hosts share the server
+}
+
+function wpch_check_lock($wait) {
+	global $wpdb;
+	$got = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', wpch_check_lock_name(), $wait));
+	return $got === null ? null : (int) $got === 1;
+}
+
+function wpch_check_unlock() {
+	global $wpdb;
+	$wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', wpch_check_lock_name()));
+}
+
 // the parts wordpress.org didn't answer for, of core, plugins and themes ([] = a good check); up to WPCH_CHECK_TRIES tries
 function wpch_refresh_updates($pause = WPCH_CHECK_PAUSE) {
 	wpch_admin_includes();
+	$lock = wpch_check_lock(WPCH_CHECK_WAIT); // false after the wait: check anyway rather than not at all
+	try {
+		return wpch_check_wordpress_org($pause);
+	} finally {
+		if ($lock) wpch_check_unlock();
+	}
+}
+
+function wpch_check_wordpress_org($pause) {
 	for ($try = 1; ; $try++) {
 		$ok   = ['core' => false, 'plugins' => false, 'themes' => false];
 		$seen = function ($response, $url) use (&$ok) {
@@ -696,10 +728,9 @@ function wpch_refresh_updates($pause = WPCH_CHECK_PAUSE) {
 	return $failed;
 }
 
-// reuse a good check from the last few minutes, otherwise check again; the parts wordpress.org didn't answer for
+// a check of this request's own before installing (see wpch_check_lock); the parts wordpress.org didn't answer for
 function wpch_updates_ready() {
-	wpch_admin_includes();
-	return time() - (int) wpch_option('wpch_updates_checked') < WPCH_CHECK_FRESH ? [] : wpch_refresh_updates();
+	return wpch_refresh_updates();
 }
 
 // pending updates as the last check left them
@@ -1320,8 +1351,8 @@ function wpch_backup_pct(array $s) {
 function wpch_backup_start(array &$s) {
 	$args    = $s['args'];
 	$only    = isset($args['only']) ? array_map('strval', (array) $args['only']) : null;
-	// the status check the hub sent just before is reused. What's listed is installed either way; when wordpress.org
-	// didn't answer for a part, its free updates may be missing from the list, and the backup says so
+	// a check of its own (not the status check the hub sent just before). What's listed is installed either way; when
+	// wordpress.org didn't answer for a part, its free updates may be missing from the list, and the backup says so
 	$failed  = empty($args['update']) ? [] : wpch_updates_ready();
 	$updates = wpch_update_list();
 	// nightly / "update everything" runs leave premium updates alone
@@ -1332,7 +1363,10 @@ function wpch_backup_start(array &$s) {
 	// before updates the database is enough when the hub asks for it: an update's rollback puts files back from its own
 	// copies of the folders it replaces, and the database from this export. A files-only backup can't roll back.
 	$scope = in_array($args['scope'] ?? '', $update ? ['db'] : ['db', 'files'], true) ? $args['scope'] : 'both';
-	$s += ['only' => array_values($only), 'update' => (bool) $update, 'scope' => $scope, 'volumes' => [], 'part' => 1, 'size' => 0, 'chunks' => 0, 'packed' => 0, 'done' => 0, 'total' => 0, 'listpos' => 0];
+	// what to install, kept with the job: on some sites WordPress's update list doesn't last from one request to the next
+	// (an object cache that loses it), and the install steps, requests later, found nothing and installed nothing
+	$listed = !$update ? [] : array_values(array_map(fn($u) => [$u['type'], $u['id']], array_filter($updates, fn($u) => in_array($u['id'], $only, true))));
+	$s += ['only' => array_values($only), 'listed' => $listed, 'update' => (bool) $update, 'scope' => $scope, 'volumes' => [], 'part' => 1, 'size' => 0, 'chunks' => 0, 'packed' => 0, 'done' => 0, 'total' => 0, 'listpos' => 0];
 	if ($scope === 'files') {
 		$s['stage'] = 'list';
 		return;
@@ -1489,10 +1523,13 @@ function wpch_backup_prepare(array &$s) {
 	$s['kind'] = 'update';
 	$only  = $s['only'];
 	$pick  = fn($ids) => array_values(array_intersect($ids, $only));
-	$items = [];
-	foreach ($pick(array_keys(get_plugin_updates())) as $id) $items[] = ['plugin', $id];
-	foreach ($pick(array_keys(get_theme_updates())) as $id) $items[] = ['theme', $id];
-	if (wpch_core_offer() && $pick(['core'])) $items[] = ['core', 'core'];
+	$items = $s['listed'] ?? null; // each install step asks wordpress.org again if WordPress no longer has the item offered
+	if ($items === null) { // a job started by an older connector
+		$items = [];
+		foreach ($pick(array_keys(get_plugin_updates())) as $id) $items[] = ['plugin', $id];
+		foreach ($pick(array_keys(get_theme_updates())) as $id) $items[] = ['theme', $id];
+		if (wpch_core_offer() && $pick(['core'])) $items[] = ['core', 'core'];
+	}
 	$s += ['items' => $items, 'snaps' => 0, 'i' => 0, 'res' => ['updated' => [], 'failed' => [], 'errors' => []]];
 	$s['stage'] = 'snapshot';
 }
