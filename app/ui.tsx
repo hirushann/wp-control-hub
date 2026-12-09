@@ -90,14 +90,15 @@ export function Card({ title, action, children, className = "" }: {
   );
 }
 
-export type Tone = "ok" | "warn" | "bad" | "muted";
+export type Tone = "ok" | "warn" | "bad" | "muted" | "pro";
 const toneClass: Record<Tone, string> = {
   ok: "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-400 dark:ring-emerald-500/25",
   warn: "bg-amber-50 text-amber-800 ring-amber-600/25 dark:bg-amber-500/10 dark:text-amber-400 dark:ring-amber-500/25",
   bad: "bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-500/10 dark:text-red-400 dark:ring-red-500/25",
   muted: "bg-zinc-100 text-zinc-600 ring-zinc-500/20 dark:bg-zinc-800 dark:text-zinc-400 dark:ring-zinc-700",
+  pro: "bg-violet-50 text-violet-700 ring-violet-600/20 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-400/30",
 };
-const dotClass: Record<Tone, string> = { ok: "bg-emerald-500", warn: "bg-amber-500", bad: "bg-red-500", muted: "bg-zinc-400" };
+const dotClass: Record<Tone, string> = { ok: "bg-emerald-500", warn: "bg-amber-500", bad: "bg-red-500", muted: "bg-zinc-400", pro: "bg-violet-500" };
 
 export function Badge({ tone, children, title }: { tone: Tone; children: React.ReactNode; title?: string }) {
   return (
@@ -106,6 +107,11 @@ export function Badge({ tone, children, title }: { tone: Tone; children: React.R
       {children}
     </span>
   );
+}
+
+// pending updates from paid vendors: never installed by the nightly run, someone ticks them on the site's page
+export function ProBadge({ n }: { n: number }) {
+  return <Badge tone="pro" title="Pro (paid) plugins or themes: check the license is active, then tick them on the site's page to install">{n} pro</Badge>;
 }
 
 // spinner + job name, for work still running on a site
@@ -130,7 +136,7 @@ export const inputClass =
   "h-9 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15 dark:border-zinc-700 dark:bg-zinc-950 dark:focus:border-zinc-300 dark:focus:ring-white/10";
 
 export function Kpi({ icon, label, value, sub, tone = "muted" }: { icon: keyof typeof ICONS; label: string; value: React.ReactNode; sub?: React.ReactNode; tone?: Tone }) {
-  const iconTone = { ok: "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400", warn: "bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400", bad: "bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400", muted: "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400" }[tone];
+  const iconTone = { ok: "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400", warn: "bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400", bad: "bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400", muted: "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400", pro: "bg-violet-50 text-violet-600 dark:bg-violet-500/10 dark:text-violet-300" }[tone];
   return (
     <div className="flex items-start gap-3.5 rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:border-zinc-800 dark:bg-zinc-900">
       <span className={`grid size-10 shrink-0 place-items-center rounded-xl ${iconTone}`}><Icon name={icon} className="size-5" /></span>

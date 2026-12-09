@@ -1207,10 +1207,16 @@ export function summarize(reports: Report[]) {
   };
 }
 
+// pending updates split: free ones (nightly runs install them) and pro ones (paid vendors: someone ticks them by hand)
+export function countUpdates(updates?: { premium?: boolean }[] | null) {
+  const pro = (updates ?? []).filter((u) => u.premium).length;
+  return { free: (updates ?? []).length - pro, pro };
+}
+
 // What needs a human on one site, most serious first; tone = worst of them. Shared by the dashboard and site page.
 export function siteAttention(a: {
   info?: { https?: boolean; indexing?: boolean; maintenance?: boolean; debug?: boolean };
-  findings: number; pending: number; adminWarnings: number; lastBackupAt?: number; failedJobs?: number; failedUpdates?: number; now: number;
+  findings: number; pending: number; pro?: number; adminWarnings: number; lastBackupAt?: number; failedJobs?: number; failedUpdates?: number; now: number;
   lowDisk?: boolean;
 }) {
   const bad = [
@@ -1224,6 +1230,7 @@ export function siteAttention(a: {
     a.adminWarnings && `${a.adminWarnings} admin account warning${a.adminWarnings > 1 ? "s" : ""}`,
     a.failedUpdates && `${a.failedUpdates} update${a.failedUpdates > 1 ? "s" : ""} failed`,
     a.pending && `${a.pending} update${a.pending > 1 ? "s" : ""} pending`,
+    a.pro && `${a.pro} pro update${a.pro > 1 ? "s" : ""} to install by hand`,
     a.info?.maintenance && "Maintenance mode is on",
     a.info?.debug && "Debug mode is on",
     a.info && a.info.indexing === false && "Hidden from search engines",

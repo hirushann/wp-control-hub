@@ -115,7 +115,7 @@ async function Settings({ searchParams }: { searchParams: PageProps<"/settings">
       <Card title="How the schedule works">
         <ul className="list-disc space-y-2 pl-4 text-sm text-zinc-600 dark:text-zinc-400">
           <li>Every site gets the same schedule. Backups, updates and scans start at the start time; update checks repeat through the day.</li>
-          <li><span className="font-medium text-zinc-900 dark:text-zinc-100">Back up &amp; install updates</span> takes a full backup first and rolls the site back if an update breaks it. Premium plugins without an update link are left alone.</li>
+          <li><span className="font-medium text-zinc-900 dark:text-zinc-100">Back up &amp; install updates</span> takes a full backup first and rolls the site back if an update breaks it. Pro (paid) plugins are left alone: tick them on the site’s page.</li>
           <li>Buttons on the dashboard and in WordPress still work any time.</li>
         </ul>
       </Card>

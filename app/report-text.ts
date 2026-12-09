@@ -1,5 +1,11 @@
 import { bytes } from "@/app/ui";
-import { type Report, type Setting, SETTINGS } from "@/lib/hub";
+import { countUpdates, type Report, type Setting, SETTINGS } from "@/lib/hub";
+
+// "5 updates pending" or "5 updates pending, 2 pro"
+const pendingText = (updates?: { premium?: boolean }[]) => {
+  const { free, pro } = countUpdates(updates);
+  return `${free} update${free === 1 ? "" : "s"} pending${pro ? `, ${pro} pro` : ""}`;
+};
 
 export const scopeLabel: Record<string, string> = { db: "database only", files: "files only" };
 
@@ -13,7 +19,7 @@ export function reportDetail(r: Report) {
     : r.type === "queued" ? `${d.job} started`
     : r.type === "update" ? (rolledBack ? `Rolled back: ${d.reason}` : `${d.updated.length} updated${d.failed?.length ? `, ${d.failed.length} failed` : ""}`)
       + (d.failed?.length ? ` · ${d.failed.map((f: string) => `${f.split("/")[0]}: ${d.errors?.[f] ?? "no reason recorded (connector older than 0.5.1)"}`).join(" · ")}` : "")
-    : r.type === "status" ? [`${d.updates?.length ?? 0} updates pending`, warning, d.info?.disk_free != null && `${bytes(d.info.disk_free)} disk free`, d.cleaned > 0 && `removed ${bytes(d.cleaned)} of leftover backup files`].filter(Boolean).join(" · ")
+    : r.type === "status" ? [pendingText(d.updates), warning, d.info?.disk_free != null && `${bytes(d.info.disk_free)} disk free`, d.cleaned > 0 && `removed ${bytes(d.cleaned)} of leftover backup files`].filter(Boolean).join(" · ")
     : r.type === "scan" ? `${d.findings.length} findings`
     : r.type === "backup" ? `${bytes(d.size)} uploaded${scopeLabel[d.scope] ? ` (${scopeLabel[d.scope]})` : ""}${warning ? ` · ${warning}` : ""}`
     : r.type === "restore" ? (d.checked ? (d.was_broken ? "Checked afterwards: the site works again" : "Checked afterwards: the site works") : d.note ?? "Not checked afterwards (connector older than 0.12.0)")

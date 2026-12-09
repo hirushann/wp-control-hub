@@ -6,8 +6,8 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 import { currentUser, deleteSite, manageUser, restoreBackup, runCommand, saveAllowedAdmins, setSiteHost, setSiteOrg, toggleSetting } from "@/app/actions";
 import { AutoRefresh, BackupDialog, SubmitButton, Switch } from "@/app/buttons";
-import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Shell, Skeleton } from "@/app/ui";
-import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures, getHosts, siteServer } from "@/lib/hub";
+import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, ProBadge, Shell, Skeleton } from "@/app/ui";
+import { adminIssues, canSee, diskSpace, isRestricted, connectionKey, type Env, getOrgs, getSite, PLUGIN_VERSION, type Setting, SETTINGS, siteAttention, siteBackups, notConnected, runningJobs, siteReports, updateFailures, getHosts, siteServer, countUpdates } from "@/lib/hub";
 
 export default function SitePage({ params, searchParams }: PageProps<"/sites/[id]">) {
   return (
@@ -66,8 +66,9 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
   const backupAge = backups[0] ? now - backups[0].created_at : Infinity;
   const disk = diskSpace(info, backups[0]?.size);
 
+  const counts = countUpdates(updates);
   const { items: attention, tone } = siteAttention({
-    info, findings: findings.length, pending: updates.length, adminWarnings: issues.length, lastBackupAt: backups[0]?.created_at, now, lowDisk: disk.low,
+    info, findings: findings.length, pending: counts.free, pro: counts.pro, adminWarnings: issues.length, lastBackupAt: backups[0]?.created_at, now, lowDisk: disk.low,
   });
 
   return (
@@ -111,7 +112,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
             </Link>
             <form action={runCommand}>
               <input type="hidden" name="id" value={site.id} />
-              <SubmitButton name="cmd" value="update" variant="primary" confirm="Back up, then install all updates except premium ones? It rolls back automatically if the site breaks.">
+              <SubmitButton name="cmd" value="update" variant="primary" confirm="Back up, then install all updates except pro ones? It rolls back automatically if the site breaks.">
                 Back up &amp; update
               </SubmitButton>
             </form>
@@ -157,9 +158,9 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
         <Kpi icon="shield" label="Security" tone={!scan ? "muted" : findings.length ? "bad" : "ok"}
           value={!scan ? "Not scanned" : findings.length ? `${findings.length} finding${findings.length > 1 ? "s" : ""}` : "Clean"}
           sub={scan ? `Scanned ${ago(scan.created_at)}` : "Run a malware scan"} />
-        <Kpi icon="refresh" label="Updates" tone={!statusData ? "muted" : updates.length || statusData.update_check ? "warn" : "ok"}
-          value={!statusData ? "Unknown" : updates.length ? `${updates.length} pending` : statusData.update_check ? "Check incomplete" : "Up to date"}
-          sub={status ? `Checked ${ago(status.created_at)}` : "Run a check"} />
+        <Kpi icon="refresh" label="Updates" tone={!statusData ? "muted" : counts.free || statusData.update_check ? "warn" : counts.pro ? "pro" : "ok"}
+          value={!statusData ? "Unknown" : counts.free ? `${counts.free} pending` : counts.pro ? `${counts.pro} pro` : statusData.update_check ? "Check incomplete" : "Up to date"}
+          sub={[counts.free > 0 && counts.pro > 0 && `+ ${counts.pro} pro`, status ? `Checked ${ago(status.created_at)}` : "Run a check"].filter(Boolean).join(" · ")} />
         <Kpi icon="archive" label="Last backup" tone={!backups.length ? "warn" : backupAge > 2 * DAY ? "warn" : "ok"}
           value={backups[0] ? ago(backups[0].created_at) : "Never"}
           sub={backups[0] ? `${bytes(backups[0].size)} · ${backups.length} stored` : "Back up before making changes"} />
@@ -170,7 +171,7 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
-          <Card title="Pending updates" action={updates.length > 0 && <Badge tone="warn">{updates.length}</Badge>}>
+          <Card title="Pending updates" action={updates.length > 0 && <span className="flex gap-1.5">{counts.free > 0 && <Badge tone="warn">{counts.free}</Badge>}{counts.pro > 0 && <ProBadge n={counts.pro} />}</span>}>
             {statusData?.update_check && <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">The last check didn’t reach wordpress.org, so free plugin, theme and WordPress updates may be missing. Run “Check for updates” again.</p>}
             {!statusData ? <p className={muted}>Unknown until the first check.</p> : updates.length ? (
               <form action={runCommand}>
@@ -179,14 +180,14 @@ async function SiteDetail({ params, searchParams }: { params: Promise<{ id: stri
                 <ul className="-mx-2 text-sm">{regular.map((u) => updateRow(u, true))}</ul>
                 {premium.length > 0 && (
                   <div className={regular.length ? "mt-4 border-t border-zinc-100 pt-4 dark:border-zinc-800" : ""}>
-                    <h3 className="flex items-center gap-2 text-sm font-semibold">Premium <Badge tone="muted">{premium.length}</Badge></h3>
+                    <h3 className="flex items-center gap-2 text-sm font-semibold">Pro <ProBadge n={premium.length} /></h3>
                     <p className="mt-1 mb-2 text-xs text-zinc-500">From paid vendors, not wordpress.org. Never installed automatically: check the license is active on the site, then tick to include.</p>
                     <ul className="-mx-2 text-sm">{premium.map((u) => updateRow(u, false))}</ul>
                   </div>
                 )}
                 {updates.every((u) => u.id) ? (
                   <div className="mt-4 flex items-center justify-between gap-3 border-t border-zinc-100 pt-4 dark:border-zinc-800">
-                    <p className="text-xs text-zinc-500">A full backup is taken first; the site rolls back automatically if it breaks. Nightly runs install everything except premium.</p>
+                    <p className="text-xs text-zinc-500">A full backup is taken first; the site rolls back automatically if it breaks. Nightly runs install everything except pro.</p>
                     <SubmitButton name="cmd" value="update" variant="primary" confirm="Back up, then install the ticked updates? It rolls back automatically if the site breaks.">
                       Update selected
                     </SubmitButton>

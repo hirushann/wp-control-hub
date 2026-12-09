@@ -4,9 +4,9 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { addSite, bulkCommand, bulkSetHost, currentUser, setPairing, updateAllConnectors } from "./actions";
 import { AutoRefresh, BulkBar, SiteFilters, SubmitButton } from "./buttons";
-import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, Running, Shell, Skeleton, type Tone } from "./ui";
+import { ago, Badge, bytes, Card, fmtDate, host, Icon, inputClass, Kpi, ProBadge, Running, Shell, Skeleton, type Tone } from "./ui";
 import { siteMatches } from "@/lib/search";
-import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText, getHosts } from "@/lib/hub";
+import { adminIssues, diskSpace, getSchedule, canSee, isRestricted, notConnected, recentReports, runningJobs, updateFailures, connectorVersion, type Env, getOrgs, getSites, lastBackups, latestReports, pairingUntil, PLUGIN_VERSION, siteAttention, siteServer, plainText, getHosts, countUpdates } from "@/lib/hub";
 
 export default function Home({ searchParams }: PageProps<"/">) {
   return (
@@ -143,7 +143,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
     const status = r("status"), scan = r("scan");
     const st = status?.ok ? JSON.parse(status.data) : null;
     const findings = scan?.ok ? JSON.parse(scan.data).findings.length : 0;
-    const pending = st?.updates.length ?? 0;
+    const { free: pending, pro } = countUpdates(st?.updates);
     const issues = adminIssues(s, status, max);
     // a job whose latest run failed (an older failure fixed by a later success doesn't count)
     const failedJobs = ["status", "scan", "update", "backup", "restore", "connector"].filter((t) => r(t) && !r(t)!.ok).length;
@@ -154,8 +154,8 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
     const lastUpdate = r("update");
     const fails = updateFailures(lastUpdate ? [lastUpdate] : []);
     const failedUpdates = (st?.updates ?? []).filter((u: { id?: string }) => u.id && fails.has(u.id)).length;
-    const attention = siteAttention({ info: st?.info, findings, pending, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now, lowDisk: disk.low });
-    return { s, st, scan, status, findings, pending, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info, s.host), shared: 0, backupOk: r("backup")?.ok === 1, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
+    const attention = siteAttention({ info: st?.info, findings, pending, pro, adminWarnings: issues.length, lastBackupAt, failedJobs, failedUpdates, now, lowDisk: disk.low });
+    return { s, st, scan, status, findings, pending, pro, failedUpdates, unconnected: notConnected(status), running: runningBy.get(s.id) ?? [], lastBackupAt, disk, attention, server: siteServer(st?.info, s.host), shared: 0, backupOk: r("backup")?.ok === 1, connector: connectorVersion(status), name: plainText(st?.info?.name as string | undefined), org: s.org_id ? orgNames.get(s.org_id) : undefined };
   });
   // sites per machine, across all sites (they share its limits whatever the filter)
   const onServer = new Map<string, number>();
@@ -178,6 +178,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
   const healthy = count((x) => x.attention.tone === "ok");
   const malware = count((x) => x.findings > 0);
   const pendingTotal = rows.reduce((n, x) => n + x.pending, 0);
+  const proTotal = rows.reduce((n, x) => n + x.pro, 0);
   const failedTotal = rows.reduce((n, x) => n + x.failedUpdates, 0);
   const backedUp = count((x) => !!x.lastBackupAt && now - x.lastBackupAt < 2 * 86_400_000);
   // worst first, then by name
@@ -223,7 +224,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Kpi icon="globe" label="Sites" tone={healthy === rows.length ? "ok" : "muted"} value={rows.length} sub={`${healthy} healthy · ${rows.length - healthy} to review`} />
         <Kpi icon="shield" label="Malware alerts" tone={malware ? "bad" : "ok"} value={malware ? `${malware} site${malware > 1 ? "s" : ""}` : "None"} sub={malware ? "Suspicious files found" : "All recent scans clean"} />
-        <Kpi icon="refresh" label="Pending updates" tone={pendingTotal ? "warn" : "ok"} value={pendingTotal} sub={failedTotal ? `${failedTotal} failed last time` : pendingTotal ? `Across ${count((x) => x.pending > 0)} site${count((x) => x.pending > 0) === 1 ? "" : "s"}` : "Everything current"} />
+        <Kpi icon="refresh" label="Pending updates" tone={pendingTotal ? "warn" : "ok"} value={pendingTotal} sub={[failedTotal ? `${failedTotal} failed last time` : pendingTotal ? `Across ${count((x) => x.pending > 0)} site${count((x) => x.pending > 0) === 1 ? "" : "s"}` : "Everything current", proTotal > 0 && `+ ${proTotal} pro`].filter(Boolean).join(" · ")} />
         <Kpi icon="archive" label="Backed up in 48h" tone={backedUp === rows.length ? "ok" : "warn"} value={`${backedUp} / ${rows.length}`} sub={backedUp === rows.length ? "All sites covered" : `${rows.length - backedUp} need a backup`} />
       </div>
 
@@ -261,7 +262,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
                 {showOrg && <td className="px-5 py-3.5 text-zinc-600 dark:text-zinc-400">{x.org ?? <Muted>–</Muted>}</td>}
                 <td className="px-5 py-3.5"><HealthBadge tone={x.attention.tone} items={x.attention.items} /></td>
                 <td className="px-5 py-3.5">{!x.scan ? <Muted>Not scanned</Muted> : !x.scan.ok ? <Badge tone="bad">Scan failed</Badge> : x.findings ? <Badge tone="bad">{x.findings} finding{x.findings > 1 ? "s" : ""}</Badge> : <Badge tone="ok">Clean</Badge>}</td>
-                <td className="px-5 py-3.5"><span className="flex flex-wrap gap-1.5">{!x.st ? <Muted>Unknown</Muted> : x.pending ? <Badge tone="warn">{x.pending} pending</Badge> : <Badge tone="ok">Up to date</Badge>}{x.failedUpdates > 0 && <Badge tone="bad">{x.failedUpdates} failed</Badge>}</span></td>
+                <td className="px-5 py-3.5"><span className="flex flex-wrap gap-1.5">{!x.st ? <Muted>Unknown</Muted> : x.pending ? <Badge tone="warn">{x.pending} pending</Badge> : !x.pro && <Badge tone="ok">Up to date</Badge>}{x.pro > 0 && <ProBadge n={x.pro} />}{x.failedUpdates > 0 && <Badge tone="bad">{x.failedUpdates} failed</Badge>}</span></td>
                 <td className="px-5 py-3.5">{x.lastBackupAt ? <span className={now - x.lastBackupAt > 2 * 86_400_000 ? "text-amber-700 dark:text-amber-400" : ""}>{ago(x.lastBackupAt)}</span> : <Muted>Never</Muted>}</td>
                 <td className="px-5 py-3.5"><DiskCell disk={x.disk} /></td>
                 <td className="px-5 py-3.5 tabular-nums text-zinc-600 dark:text-zinc-400">{x.st?.wp ?? "–"}</td>
@@ -285,6 +286,7 @@ async function Sites({ searchParams }: { searchParams: PageProps<"/">["searchPar
                 {x.unconnected ? <Badge tone="bad">Not connected</Badge> : x.backupOk && <ConnectedBadge />}
                 {x.findings > 0 && <Badge tone="bad">{x.findings} finding{x.findings > 1 ? "s" : ""}</Badge>}
                 {x.pending > 0 && <Badge tone="warn">{x.pending} pending</Badge>}
+                {x.pro > 0 && <ProBadge n={x.pro} />}
                 {x.failedUpdates > 0 && <Badge tone="bad">{x.failedUpdates} update{x.failedUpdates > 1 ? "s" : ""} failed</Badge>}
                 <Badge tone="muted">Backup {ago(x.lastBackupAt)}</Badge>
                 {x.disk.free !== null && <Badge tone={x.disk.low ? "bad" : "muted"}>{bytes(x.disk.free)} free</Badge>}

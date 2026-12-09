@@ -136,6 +136,14 @@ test("site attention items and tone", async () => {
   assert.deepEqual(a.items, ["2 suspicious files", "Never backed up", "1 update pending", "Debug mode is on", "Hidden from search engines"]);
   assert.equal(a.tone, "bad");
   assert.equal(siteAttention({ findings: 0, pending: 0, adminWarnings: 0, lastBackupAt: now - 3 * 86_400_000, now }).tone, "warn");
+  // pro (paid) updates are their own item
+  assert.deepEqual(siteAttention({ findings: 0, pending: 2, pro: 1, adminWarnings: 0, lastBackupAt: now - 1000, now }).items, ["2 updates pending", "1 pro update to install by hand"]);
+});
+
+test("pending updates: free and pro counted apart", async () => {
+  const { countUpdates } = await import("./hub.ts");
+  assert.deepEqual(countUpdates([{ premium: false }, {}, { premium: true }]), { free: 2, pro: 1 });
+  assert.deepEqual(countUpdates(undefined), { free: 0, pro: 0 });
 });
 
 test("site access: super and unrestricted managers see all, restricted managers only their organizations", async () => {
