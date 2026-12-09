@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.9
+ * Version: 0.13.10
  * Requires PHP: 7.4
  */
 
@@ -1616,7 +1616,7 @@ function wpch_backup_install(array &$s) {
 		$s['res']['failed'][] = $item;
 		$s['res']['errors'][$item] = is_wp_error($r) ? wpch_update_error($r) : (wpch_last_error($skin) ?: 'WordPress gave no reason');
 	}
-	if ($problem = wpch_health_problem(15)) {
+	if ($problem = wpch_health_problem(15, 45)) { // 15 s, then once more for 25 s: a slow first load; the step must end within ~2 min
 		wpch_unsnap($s, $s['i']); // now, while this request still runs: the next step needs a site that loads
 		$s['reason'] = $problem;
 		$s['stage'] = 'rollback';
@@ -1844,15 +1844,34 @@ function wpch_restore_undo(array &$s) {
 	$s['stage'] = 'done';
 }
 
-function wpch_health_problem($timeout = 30) {
+/* Does the site still load? null = yes, else why not. With $patience (seconds), a page that times out or answers with a
+   passing server error (502/503/504/508, Cloudflare's 52x) is asked again until that much time has gone: the first
+   load after an update (Elementor rebuilding its files, a cold cache, a busy shared server at night) often takes
+   longer than 15 seconds, and those sites were rolled back every night. An HTTP 500 or a critical error counts at once.
+   It stays inside this request: a site that really hangs can't run the next step, so the rollback has to happen here. */
+function wpch_health_problem($timeout = 30, $patience = 0, $pause = 5) {
+	$until = microtime(true) + $patience;
 	foreach ([home_url('/'), wp_login_url()] as $url) {
-		$r = wp_remote_get(add_query_arg('wpch_health', time(), $url), ['timeout' => $timeout, 'sslverify' => false]);
-		if (is_wp_error($r)) return "$url unreachable: " . $r->get_error_message();
-		$code = wp_remote_retrieve_response_code($r);
-		if ($code >= 500) return "$url returned HTTP $code";
-		if (stripos(wp_remote_retrieve_body($r), 'critical error') !== false) return "$url shows a critical error";
+		for ($try = 1; ; $try++) {
+			[$problem, $passing] = wpch_health_once($url, $timeout);
+			if (!$problem) break;
+			$left = $until - microtime(true);
+			if (!$passing || $try >= 3 || $left < $pause + 5) return $try > 1 ? "$problem (tried $try times)" : $problem;
+			sleep($pause);
+			$timeout = (int) max(5, min(25, $left - $pause));
+		}
 	}
 	return null;
+}
+
+// one try: [problem or null, whether the problem may pass]
+function wpch_health_once($url, $timeout) {
+	$r = wp_remote_get(add_query_arg('wpch_health', time(), $url), ['timeout' => $timeout, 'sslverify' => false]);
+	if (is_wp_error($r)) return ["$url unreachable: " . $r->get_error_message(), true];
+	$code = wp_remote_retrieve_response_code($r);
+	if ($code >= 500) return ["$url returned HTTP $code", in_array($code, [502, 503, 504, 508, 520, 521, 522, 523, 524], true)];
+	if (stripos(wp_remote_retrieve_body($r), 'critical error') !== false) return ["$url shows a critical error", false];
+	return [null, false];
 }
 
 function wpch_update_error(WP_Error $e) {

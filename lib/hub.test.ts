@@ -1486,6 +1486,44 @@ test("connector retries an update check wordpress.org didn't answer, and never t
   });
 });
 
+test("connector health check: a slow first load is asked again, a broken site rolls back at once", () => {
+  const harness = `
+    // each call answers with the next entry: "timeout", an HTTP code, or "critical"
+    $ANSWERS = []; $CALLS = [];
+    class WP_Error { function __construct(public $m) {} function get_error_message() { return $this->m; } }
+    function is_wp_error($x) { return $x instanceof WP_Error; }
+    function home_url($p) { return 'https://x.test/'; }
+    function wp_login_url() { return 'https://x.test/login'; }
+    function add_query_arg($k, $v, $u) { return $u; }
+    function wp_remote_get($url, $a) {
+      $GLOBALS['CALLS'][] = basename($url) . ':' . $a['timeout'];
+      $x = array_shift($GLOBALS['ANSWERS']) ?? 200;
+      if ($x === 'timeout') return new WP_Error('cURL error 28: Operation timed out');
+      return ['code' => $x === 'critical' ? 200 : $x, 'body' => $x === 'critical' ? 'There has been a critical error' : 'ok'];
+    }
+    function wp_remote_retrieve_response_code($r) { return $r['code']; }
+    function wp_remote_retrieve_body($r) { return $r['body']; }
+    $src = file_get_contents($argv[1]);
+    foreach (['wpch_health_problem', 'wpch_health_once'] as $fn) { preg_match('/^function ' . $fn . '\\(.*?^}$/sm', $src, $m); eval($m[0]); }
+    $run = function ($answers, $patience) { $GLOBALS['ANSWERS'] = $answers; $GLOBALS['CALLS'] = []; return [wpch_health_problem(15, $patience, 0), $GLOBALS['CALLS']]; };
+    echo json_encode([
+      'slowThenOk' => $run(['timeout', 200, 200], 45),
+      'busyThenOk' => $run([503, 200, 200], 45),
+      'alwaysSlow' => $run(['timeout', 'timeout', 'timeout'], 45),
+      'broken' => $run([500], 45),
+      'critical' => $run(['critical'], 45),
+      'noPatience' => $run(['timeout'], 0),
+    ]);`;
+  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+  const out = JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString());
+  assert.deepEqual(out.slowThenOk, [null, ["x.test:15", "x.test:25", "login:25"]]);
+  assert.deepEqual(out.busyThenOk, [null, ["x.test:15", "x.test:25", "login:25"]]);
+  assert.deepEqual(out.alwaysSlow, ["https://x.test/ unreachable: cURL error 28: Operation timed out (tried 3 times)", ["x.test:15", "x.test:25", "x.test:25"]]);
+  assert.deepEqual(out.broken, ["https://x.test/ returned HTTP 500", ["x.test:15"]]);
+  assert.deepEqual(out.critical, ["https://x.test/ shows a critical error", ["x.test:15"]]);
+  assert.deepEqual(out.noPatience, ["https://x.test/ unreachable: cURL error 28: Operation timed out", ["x.test:15"]]);
+});
+
 test("old single-zip backups: only for sites with a full backup in volumes, never a site's newest", async () => {
   const { oldFormatOf } = await import("./hub.ts");
   const b = (id: number, scope: string, volumes?: boolean) => ({ id, scope, volumes });
