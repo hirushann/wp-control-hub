@@ -1527,6 +1527,34 @@ test("connector retries an update check wordpress.org didn't answer, and never t
   });
 });
 
+test("connector update errors include the files or reason WordPress gives with them", () => {
+  const harness = `
+    class WP_Error { function __construct(public $c, public $m, public $d = null) {} function get_error_code() { return $this->c; } function get_error_message() { return $this->m; } function get_error_data() { return $this->d; } }
+    function wp_strip_all_tags($s) { return strip_tags($s); }
+    $src = file_get_contents($argv[1]);
+    preg_match('/^function wpch_update_error\\(.*?^}$/sm', $src, $m); eval($m[0]);
+    echo json_encode([
+      wpch_update_error(new WP_Error('files_not_writable', 'Some files could not be copied.', 'wp-includes/version.php, wp-admin/about.php')),
+      wpch_update_error(new WP_Error('copy_failed', 'Copy failed.', ['wp-includes/a.php', 'wp-includes/b.php'])),
+      wpch_update_error(new WP_Error('download_failed', 'Download failed.', 'cURL error 28: Operation timed out')),
+      wpch_update_error(new WP_Error('http', 'Not found.', ['status' => 404])),
+      wpch_update_error(new WP_Error('x', 'Same text.', 'Same text.')),
+      wpch_update_error(new WP_Error('x', 'Plain.')),
+      wpch_update_error(new WP_Error('no_package', 'Update package not available.')),
+    ]);`;
+  const plugin = new URL("../wp-plugin/wp-control-hub/wp-control-hub.php", import.meta.url).pathname;
+  const out = JSON.parse(execFileSync("php", ["-r", harness, plugin]).toString());
+  assert.deepEqual(out.slice(0, 6), [
+    "Some files could not be copied. (wp-includes/version.php, wp-admin/about.php)",
+    "Copy failed. (wp-includes/a.php, wp-includes/b.php)",
+    "Download failed. (cURL error 28: Operation timed out)",
+    "Not found.",
+    "Same text.",
+    "Plain.",
+  ]);
+  assert.match(out[6], /activate its license/);
+});
+
 test("connector remove plugins: deletes what's installed, keeps WPvivid's backups, refuses bad names", () => {
   const harness = `
     $PLUGINS = ['wpvivid-backuprestore/wpvivid-backuprestore.php' => [], 'wpvivid-backup-pro/wpvivid-backup-pro.php' => [], 'akismet/akismet.php' => []];

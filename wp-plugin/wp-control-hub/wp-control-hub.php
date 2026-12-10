@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Control Hub Connector
  * Description: Links this site to WP Control Hub: malware scans, admin account checks, backups to a Hetzner Storage Box, updates with automatic rollback, remote restore. Settings → Control Hub: back up now, restore a backup, and see (or clear) what the hub did on this site.
- * Version: 0.13.11
+ * Version: 0.13.12
  * Requires PHP: 7.4
  */
 
@@ -1880,7 +1880,15 @@ function wpch_health_once($url, $timeout) {
 function wpch_update_error(WP_Error $e) {
 	// premium plugins/themes only hand WordPress a download link while their license is active
 	if ($e->get_error_code() === 'no_package') return 'No download available: activate its license on the site, or update it from the vendor.';
-	return wp_strip_all_tags($e->get_error_message());
+	$msg = wp_strip_all_tags($e->get_error_message());
+	// WordPress keeps the details apart: which files it couldn't copy or write ("wp-includes/x.php, …"), or why a
+	// download failed. A list of names or a line of text is added; anything else (HTTP codes, arrays of options) isn't.
+	$data = $e->get_error_data();
+	if (is_array($data) && $data && array_values($data) === $data && count(array_filter($data, 'is_string')) === count($data)) $data = implode(', ', $data);
+	if (is_string($data) && ($data = trim(wp_strip_all_tags($data))) !== '' && stripos($msg, $data) === false) {
+		$msg .= ' (' . (strlen($data) > 500 ? substr($data, 0, 500) . '…' : $data) . ')';
+	}
+	return $msg;
 }
 
 // bulk upgrades usually return false and leave the real error in the skin's messages
