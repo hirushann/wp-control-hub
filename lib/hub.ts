@@ -107,6 +107,33 @@ export async function insertReport(env: Env, siteId: string, type: string, ok: b
     .run();
 }
 
+// The nightly run checks for updates, then installs them; the next check is a day away. So when a site reports what it
+// installed, those items come off its latest successful check's list (noted in installed_since), and the pending
+// counts are right at once without asking the site again. A rolled-back run installed nothing.
+export async function dropInstalled(env: Env, siteId: string, report: { updated?: string[]; rolled_back?: boolean }) {
+  const installed = report.rolled_back ? [] : (report.updated ?? []);
+  if (!installed.length) return;
+  const row = await env.DB.prepare("SELECT id, data FROM reports WHERE site_id = ? AND type = 'status' AND ok = 1 ORDER BY id DESC LIMIT 1")
+    .bind(siteId).first<{ id: number; data: string }>();
+  if (!row) return;
+  const d = JSON.parse(row.data);
+  const updates: { id: string }[] = d.updates ?? [];
+  const left = updates.filter((u) => !installed.includes(u.id));
+  if (left.length === updates.length) return;
+  d.installed_since = [...(d.installed_since ?? []), ...updates.filter((u) => installed.includes(u.id)).map((u) => u.id)];
+  d.updates = left;
+  await env.DB.prepare("UPDATE reports SET data = ? WHERE id = ?").bind(JSON.stringify(d), row.id).run();
+}
+
+// A check sent with the nightly run can report a few seconds after the updates went in, with the list it made before:
+// what an update report installed in the 10 minutes before this check came in comes off it too.
+export async function dropRecentlyInstalled(env: Env, siteId: string, now = Date.now()) {
+  const { results } = await env.DB.prepare("SELECT data FROM reports WHERE site_id = ? AND type = 'update' AND ok = 1 AND created_at > ?")
+    .bind(siteId, now - 10 * 60_000).all<{ data: string }>();
+  const updated = results.map((r) => JSON.parse(r.data)).filter((d) => !d.rolled_back).flatMap((d) => d.updated ?? []);
+  await dropInstalled(env, siteId, { updated });
+}
+
 // Fire a job at the plugin. The plugin answers 202 and reports back to /api/report when done.
 // fail: record a failure to send as this report type, with this in front (default: the command's own type)
 // answers that usually pass in a minute or two: rate limits, an overloaded host, the hosting account's resource limit

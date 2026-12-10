@@ -910,6 +910,47 @@ test("connector measures the site's size once per 12 hours", () => {
   }
 });
 
+test("an update report takes what it installed off the latest check's pending list", async () => {
+  const { dropInstalled } = await import("./hub.ts");
+  let status: { id: number; data: string } | null = { id: 7, data: JSON.stringify({ wp: "7.1", updates: [
+    { id: "wordfence/wordfence.php" }, { id: "core", type: "core" }, { id: "acf-pro/acf.php", premium: true },
+  ] }) };
+  const writes: unknown[][] = [];
+  const env = { DB: { prepare: (sql: string) => ({ bind: (...a: unknown[]) => ({
+    first: async () => (assert.match(sql, /type = 'status' AND ok = 1/), status),
+    run: async () => writes.push(a),
+  }) }) } } as unknown as Env;
+  await dropInstalled(env, "s", { updated: ["wordfence/wordfence.php", "core", "other/other.php"] });
+  assert.equal(writes.length, 1);
+  const d = JSON.parse(writes[0][0] as string);
+  assert.deepEqual(d.updates, [{ id: "acf-pro/acf.php", premium: true }]);
+  assert.deepEqual(d.installed_since, ["wordfence/wordfence.php", "core"]);
+  assert.equal(d.wp, "7.1");
+  assert.equal(writes[0][1], 7);
+  await dropInstalled(env, "s", { updated: ["wordfence/wordfence.php"], rolled_back: true });
+  await dropInstalled(env, "s", { updated: [] });
+  status = null;
+  await dropInstalled(env, "s", { updated: ["core"] });
+  assert.equal(writes.length, 1, "rolled back, nothing installed, or no check yet: nothing changes");
+});
+
+test("a check that reports just after an update run doesn't bring back what was installed", async () => {
+  const { dropRecentlyInstalled } = await import("./hub.ts");
+  const writes: unknown[][] = [];
+  let since = 0;
+  const env = { DB: { prepare: (sql: string) => ({ bind: (...a: unknown[]) => ({
+    all: async () => (since = a[1] as number, { results: [
+      { data: JSON.stringify({ updated: ["wordfence/wordfence.php"] }) },
+      { data: JSON.stringify({ updated: ["elementor/elementor.php"], rolled_back: true }) },
+    ] }),
+    first: async () => ({ id: 3, data: JSON.stringify({ updates: [{ id: "wordfence/wordfence.php" }, { id: "elementor/elementor.php" }] }) }),
+    run: async () => writes.push(a),
+  }) }) } } as unknown as Env;
+  await dropRecentlyInstalled(env, "s", 1_000_000_000);
+  assert.equal(since, 1_000_000_000 - 600_000);
+  assert.deepEqual(JSON.parse(writes[0][0] as string).updates, [{ id: "elementor/elementor.php" }], "a rolled-back item stays pending");
+});
+
 test("activity history: 90 days unless set; the clean-up keeps what pages still need", async () => {
   const { getHistoryDays, pruneHistory, activityLog } = await import("./hub.ts");
   let saved: string | null = null;

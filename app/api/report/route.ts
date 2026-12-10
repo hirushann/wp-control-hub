@@ -1,5 +1,5 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import { continueJob, type Env, getSite, insertReport, REPORT_TYPES, saveProgress, sendCommand, verify } from "@/lib/hub";
+import { continueJob, dropInstalled, dropRecentlyInstalled, type Env, getSite, insertReport, REPORT_TYPES, saveProgress, sendCommand, verify } from "@/lib/hub";
 
 // Plugin → hub. Must be reachable without Cloudflare Access (add a bypass rule for /api/report).
 export async function POST(req: Request) {
@@ -24,5 +24,7 @@ export async function POST(req: Request) {
   await insertReport(env, site.id, type, Boolean(ok), data ?? {});
   // the status sent along with a self-update comes from the old code still in memory; ask the new code for a fresh one
   if (type === "connector" && ok) await sendCommand(env, site, "status");
+  if (type === "update" && ok) await dropInstalled(env, site.id, data ?? {});
+  if (type === "status" && ok) await dropRecentlyInstalled(env, site.id);
   return new Response(null, { status: 204 });
 }
